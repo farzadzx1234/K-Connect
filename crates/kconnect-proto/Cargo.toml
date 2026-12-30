@@ -1,0 +1,12 @@
+[package]
+name = "kconnect-proto"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Platform-agnostic wire framing, signaling, and multiplexed session protocol for K-Connect"
+
+[dependencies]
+serde.workspace = true
+thiserror.workspace = true
+url.workspace = true
+base64.workspace = true

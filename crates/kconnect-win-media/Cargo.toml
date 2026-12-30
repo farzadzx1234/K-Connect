@@ -1,0 +1,38 @@
+[package]
+name = "kconnect-win-media"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Windows-only DXGI/WGC screen capture, OpenH264 codec, WASAPI/cpal audio, SendInput injection, clipboard, and privacy blackout screen"
+
+[dependencies]
+kconnect-proto.workspace = true
+kconnect-core = { path = "../kconnect-core" }
+thiserror.workspace = true
+tracing.workspace = true
+blake3.workspace = true
+tokio.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows-capture.workspace = true
+openh264.workspace = true
+wasapi.workspace = true
+cpal.workspace = true
+rusty-opus.workspace = true
+windows = { workspace = true, features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Gdi",
+    "Win32_Graphics_Dxgi",
+    "Win32_Media",
+    "Win32_Media_MediaFoundation",
+    "Win32_System_Com",
+    "Win32_System_DataExchange",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Memory",
+    "Win32_System_Ole",
+    "Win32_System_Threading",
+    "Win32_System_Variant",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+] }

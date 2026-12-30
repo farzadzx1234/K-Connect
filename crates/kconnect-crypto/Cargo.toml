@@ -1,0 +1,32 @@
+[package]
+name = "kconnect-crypto"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Platform-agnostic Hybrid PQC identity, handshake, AEAD session cipher, and Argon2id auth for K-Connect"
+
+[features]
+default = []
+dpapi = ["dep:windows"]
+
+[dependencies]
+kconnect-proto.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+subtle.workspace = true
+x25519-dalek.workspace = true
+ed25519-dalek.workspace = true
+ml-kem.workspace = true
+ml-dsa.workspace = true
+aes-gcm.workspace = true
+chacha20poly1305.workspace = true
+hkdf.workspace = true
+sha2.workspace = true
+blake3.workspace = true
+argon2.workspace = true
+zeroize.workspace = true
+rand_core.workspace = true
+getrandom.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows = { workspace = true, optional = true }

@@ -1,0 +1,157 @@
+/* K-Connect 2027 Design Tokens — Concept 1 + PANTONE 14-4812 Aqua Splash */
+/* PANTONE 14-4812 TCX "Aqua Splash": #85CED1 | rgb(133, 206, 209) */
+
+@font-face {
+  font-family: "Vazirmatn";
+  src: url("../assets/fonts/Vazirmatn-Variable.woff2") format("woff2");
+  font-weight: 100 900;
+  font-style: normal;
+  font-display: swap;
+}
+
+:root {
+  color-scheme: dark;
+
+  --font-sans: "Vazirmatn", "Yekan Bakh", "Segoe UI Variable Text", "Segoe UI", "Tahoma", sans-serif;
+  --font-display: "Vazirmatn", "Yekan Bakh", "Segoe UI Variable Display", "Segoe UI", sans-serif;
+  --font-mono: "Cascadia Mono", ui-monospace, "SF Mono", "Consolas", monospace;
+
+  /* PANTONE 14-4812 Aqua Splash (2027 Color of the Year) */
+  --brand: #85ced1;
+  --brand-hover: #9cd9dc;
+  --brand-active: #6cbcc0;
+  --brand-ink: #0b2224;
+  --brand-soft: rgba(133, 206, 209, 0.14);
+  --brand-ring: rgba(133, 206, 209, 0.30);
+
+  --brand-deep: #5fb8bc;
+  --brand-gradient: #85ced1;
+  --accent: #85ced1;
+  --accent-fill: #85ced1;
+  --accent-fill-hover: #9cd9dc;
+  --accent-text: #85ced1;
+  --accent-soft: rgba(133, 206, 209, 0.14);
+  --accent-ring: rgba(133, 206, 209, 0.30);
+
+  /* Semantic Functional Colors */
+  --red-fill: #c83333;
+  --red: #ef5350;
+  --orange: #e6a23c;
+  --green: #3ecf8e;
+  --blue: #60a5fa;
+  --gray: #8b9499;
+
+  /* Clean Flat Dark Charcoal Hierarchy */
+  --canvas: #1b1d1f;
+  --surface-chrome: #16181a;
+  --surface-card: #222528;
+  --surface-hover: #292d31;
+  --surface-input: #141618;
+  --surface-overlay: #202326;
+
+  /* Text Hierarchy */
+  --label: #f1f4f5;
+  --label-2: #a3aeb2;
+  --placeholder: #737f84;
+  --label-3: #687378;
+  --label-4: #3e4549;
+
+  /* Hairlines */
+  --separator: rgba(255, 255, 255, 0.08);
+  --border-strong: rgba(255, 255, 255, 0.14);
+  --border-accent: rgba(133, 206, 209, 0.45);
+  --fill: rgba(255, 255, 255, 0.10);
+  --fill-2: rgba(255, 255, 255, 0.06);
+  --switch-off: rgba(255, 255, 255, 0.22);
+
+  /* Compatibility tokens */
+  --bg: var(--surface-overlay);
+  --bg-2: var(--surface-card);
+  --bg-cell: var(--surface-input);
+  --bg-grouped: var(--canvas);
+  --bg-elevated: var(--surface-card);
+  --bg-input: var(--surface-input);
+
+  /* Status Pills */
+  --status-green-bg: rgba(62, 207, 142, 0.14);
+  --status-green-fg: #5de0a4;
+  --status-orange-bg: rgba(230, 162, 60, 0.16);
+  --status-orange-fg: #f3bd68;
+  --status-red-bg: rgba(239, 83, 80, 0.16);
+  --status-red-fg: #f79290;
+  --status-blue-bg: rgba(133, 206, 209, 0.15);
+  --status-blue-fg: #9cd9dc;
+  --status-gray-bg: rgba(255, 255, 255, 0.08);
+  --status-gray-fg: #b8c2c6;
+
+  --shadow-modal: 0 0 0 1px var(--border-strong), 0 24px 64px rgba(0, 0, 0, 0.56);
+
+  --radius-xs: 6px;
+  --radius-sm: 8px;
+  --radius-md: 10px;
+  --radius-lg: 12px;
+  --radius-pill: 9999px;
+
+  --motion-ease: cubic-bezier(0.23, 1, 0.32, 1);
+  --motion-dur: 0.16s;
+}
+
+:root[data-theme="light"] {
+  color-scheme: light;
+
+  --brand: #85ced1;
+  --brand-hover: #6ec0c4;
+  --brand-active: #5ab1b5;
+  --brand-ink: #0b2426;
+  --brand-soft: rgba(133, 206, 209, 0.24);
+  --brand-ring: rgba(28, 114, 119, 0.28);
+
+  --brand-deep: #1b7378;
+  --brand-gradient: #85ced1;
+  --accent: #186a6f;
+  --accent-fill: #85ced1;
+  --accent-fill-hover: #6ec0c4;
+  --accent-text: #166166;
+  --accent-soft: rgba(133, 206, 209, 0.22);
+  --accent-ring: rgba(22, 97, 102, 0.24);
+
+  --red-fill: #c62828;
+  --red: #c62828;
+  --orange: #b45309;
+  --green: #15803d;
+  --blue: #1d4ed8;
+  --gray: #5e6f73;
+
+  --canvas: #f3f7f7;
+  --surface-chrome: #ffffff;
+  --surface-card: #ffffff;
+  --surface-hover: #eaf1f1;
+  --surface-input: #eef3f3;
+  --surface-overlay: #ffffff;
+
+  --label: #152123;
+  --label-2: #4a5d60;
+  --placeholder: #708285;
+  --label-3: #7f9093;
+  --label-4: #cbd5d7;
+
+  --separator: rgba(17, 36, 38, 0.09);
+  --border-strong: rgba(17, 36, 38, 0.15);
+  --border-accent: rgba(22, 97, 102, 0.42);
+  --fill: rgba(17, 36, 38, 0.08);
+  --fill-2: rgba(17, 36, 38, 0.045);
+  --switch-off: rgba(17, 36, 38, 0.20);
+
+  --status-green-bg: rgba(21, 128, 61, 0.11);
+  --status-green-fg: #14532d;
+  --status-orange-bg: rgba(180, 83, 9, 0.11);
+  --status-orange-fg: #92400e;
+  --status-red-bg: rgba(198, 40, 40, 0.10);
+  --status-red-fg: #991b1b;
+  --status-blue-bg: rgba(133, 206, 209, 0.28);
+  --status-blue-fg: #14565a;
+  --status-gray-bg: rgba(17, 36, 38, 0.07);
+  --status-gray-fg: #3b4b4e;
+
+  --shadow-modal: 0 0 0 1px var(--separator), 0 20px 52px rgba(13, 32, 34, 0.14);
+}

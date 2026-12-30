@@ -1,0 +1,29 @@
+[package]
+name = "kconnect-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Platform-agnostic client engine, PQ-TLS verifier, LAN discovery, P2P QUIC/Relay transport, and session features for K-Connect"
+
+[dependencies]
+kconnect-proto.workspace = true
+kconnect-crypto.workspace = true
+
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+base64.workspace = true
+subtle.workspace = true
+blake3.workspace = true
+zeroize.workspace = true
+rand_core.workspace = true
+getrandom.workspace = true
+chacha20poly1305.workspace = true
+
+tokio.workspace = true
+rustls.workspace = true
+aws-lc-rs.workspace = true
+tokio-rustls.workspace = true
+quinn = { workspace = true, features = ["runtime-tokio", "rustls-aws-lc-rs"] }
+mp4.workspace = true
+tracing.workspace = true

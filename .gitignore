@@ -1,0 +1,36 @@
+# Rust / Cargo
+/target/
+**/*.rs.bk
+*.pdb
+
+# Node / Frontend
+**/node_modules/
+**/dist/
+**/dist-ssr/
+*.local
+
+# IDE & OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+
+# Secrets, keys, local certs, runtime state & logs
+*.pem
+*.key
+*.crt
+*.p12
+*.pfx
+*.env
+.env.*
+*.log
+*.log.*
+server.toml
+data_dir/
+settings.json
+servers.json
+address_book.json
+shared_files/
+recordings/
+*.db
+*.sqlite
