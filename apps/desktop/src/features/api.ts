@@ -242,6 +242,7 @@ export const featuresApi = {
     onFileProgress?: (item: FileTransferItemDto) => void;
     onChatMessage?: (msg: ChatRecordDto) => void;
     onWhiteboardUpdate?: (strokes: WhiteboardStrokeDto[]) => void;
+    onRecordingError?: (error: string) => void;
     onRecordingState?: (status: RecordingStatusDto) => void;
     onTunnelUpdate?: (tunnels: TunnelListenerDto[]) => void;
   }): Promise<() => void> {
@@ -267,6 +268,11 @@ export const featuresApi = {
           handlers.onWhiteboardUpdate?.(e.payload)
         )
       );
+    }
+    if (handlers.onRecordingError) {
+      unlisteners.push(await listen<string>("kconnect://recording-error", (e) =>
+        handlers.onRecordingError?.(e.payload)
+      ));
     }
     if (handlers.onRecordingState) {
       unlisteners.push(

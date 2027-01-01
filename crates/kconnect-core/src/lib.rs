@@ -228,6 +228,25 @@ mod tests {
             panic!("expected FileOffer");
         };
 
+        // Recover a crash between the last write and rename, including corrupt data.
+        let part = dst_dir.join("sample.bin.part");
+        fs::write(&part, &payload).unwrap();
+        assert!(matches!(
+            receiver.accept_offer(43, &remote_path, size, blake3_full).unwrap(),
+            SessionMessage::FileAck {
+                next_offset, complete: true, verified_ok: true, ..
+            } if next_offset == size
+        ));
+        assert_eq!(fs::read(dst_dir.join("sample.bin")).unwrap(), payload);
+        assert!(!part.exists());
+        fs::remove_file(dst_dir.join("sample.bin")).unwrap();
+        fs::write(&part, vec![0; payload.len()]).unwrap();
+        assert!(matches!(
+            receiver.accept_offer(44, &remote_path, size, blake3_full).unwrap(),
+            SessionMessage::FileAck { complete: true, verified_ok: false, .. }
+        ));
+        assert!(!part.exists() && !dst_dir.join("sample.bin").exists());
+
         // Simulate partial first chunk written to .part before resume
         let resume_req = receiver
             .accept_offer(transfer_id, &remote_path, size, blake3_full)

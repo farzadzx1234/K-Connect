@@ -287,19 +287,7 @@ impl FeatureHub {
     }
 
     pub async fn reset_on_session_end(&self, state: &DesktopAppState, app: &AppHandle) {
-        // Stop and finalize any active recording cleanly
-        state.recording_active.store(false, Ordering::Release);
-        if let Some(mut rec) = state.recorder.lock().await.take() {
-            let _ = rec.finish();
-        }
-        *self.recording_path.lock().await = None;
-        let _ = app.emit(
-            "kconnect://recording-state",
-            RecordingStatusDto {
-                active: false,
-                current_path: None,
-            },
-        );
+        let _ = update_recording(state, app, None).await;
 
         // Close all tunnels & cancel active file transfers
         self.close_all_tunnels(state, app).await;
@@ -2090,11 +2078,22 @@ pub async fn start_recording(
         None => rec_dir.join(format!("kconnect-session-{}.mp4", now_unix_ms())),
     };
 
+    let mut slot = state.recorder.lock().await;
+    if slot.is_some() {
+        return Err("Session recording is already active.".into());
+    }
     let rec = Mp4Recorder::new(&target_path, width, height, None).map_err(|e| e.to_string())?;
-    *state.recorder.lock().await = Some(rec);
+    *slot = Some(rec);
     state.recording_active.store(true, Ordering::Release);
     let path_str = target_path.to_string_lossy().into_owned();
     *state.features.recording_path.lock().await = Some(path_str.clone());
+
+    let status = RecordingStatusDto {
+        active: true,
+        current_path: Some(path_str),
+    };
+    let _ = app.emit("kconnect://recording-state", status.clone());
+    drop(slot);
 
     if is_controller {
         let _ = send_encrypted_message(
@@ -2107,11 +2106,6 @@ pub async fn start_recording(
         .await;
     }
 
-    let status = RecordingStatusDto {
-        active: true,
-        current_path: Some(path_str),
-    };
-    let _ = app.emit("kconnect://recording-state", status.clone());
     Ok(status)
 }
 
@@ -2120,17 +2114,42 @@ pub async fn stop_recording(
     state: State<'_, Arc<DesktopAppState>>,
     app: AppHandle,
 ) -> Result<RecordingStatusDto, String> {
+    update_recording(&state, &app, None).await?;
+    Ok(RecordingStatusDto { active: false, current_path: None })
+}
+
+/// Serialize state changes with frame writes so a failing writer cannot stop a new recording.
+pub(crate) async fn update_recording(
+    state: &DesktopAppState,
+    app: &AppHandle,
+    frame: Option<(u64, bool, &[u8])>,
+) -> Result<(), String> {
+    let mut slot = state.recorder.lock().await;
+    let mut error = None;
+    if let Some((timestamp, keyframe, bytes)) = frame {
+        let Some(rec) = slot.as_mut() else {
+            return Ok(());
+        };
+        match rec.write_h264_annexb(timestamp, keyframe, bytes) {
+            Ok(()) => return Ok(()),
+            Err(err) => error = Some(err.to_string()),
+        }
+    }
     state.recording_active.store(false, Ordering::Release);
-    if let Some(mut rec) = state.recorder.lock().await.take() {
-        rec.finish().map_err(|e| e.to_string())?;
+    if let Some(mut rec) = slot.take()
+        && let Err(err) = rec.finish()
+    {
+        error.get_or_insert_with(|| err.to_string());
     }
     *state.features.recording_path.lock().await = None;
-    let status = RecordingStatusDto {
-        active: false,
-        current_path: None,
-    };
-    let _ = app.emit("kconnect://recording-state", status.clone());
-    Ok(status)
+    let status = RecordingStatusDto { active: false, current_path: None };
+    let _ = app.emit("kconnect://recording-state", status);
+    if let Some(err) = error {
+        warn!("Recording stopped after a write failure: {err}");
+        let _ = app.emit("kconnect://recording-error", &err);
+        return Err(err);
+    }
+    Ok(())
 }
 
 #[tauri::command]

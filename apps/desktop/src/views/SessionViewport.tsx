@@ -504,6 +504,7 @@ export function SessionViewport({
   const [morePopoverOpen, setMorePopoverOpen] = useState(false);
   const [optimisticPerms, setOptimisticPerms] = useState<PermissionProfile | null>(null);
   const [pendingPermKey, setPendingPermKey] = useState<HostToggleKey | null>(null);
+  const [recordingError, setRecordingError] = useState<string | null>(null);
   const [permError, setPermError] = useState<string | null>(null);
 
   const basePerms: PermissionProfile = session.permissions ?? {
@@ -529,6 +530,7 @@ export function SessionViewport({
     featuresApi
       .subscribeFeatureEvents({
         onRecordingState: (st) => setRecording(st.active),
+        onRecordingError: setRecordingError,
       })
       .then((fn) => {
         unsubRec = fn;
@@ -1453,11 +1455,11 @@ export function SessionViewport({
 
   const handleToggleRecording = () => {
     if (!effectivePerms.view_screen) return;
-    if (recording) {
-      void featuresApi.stopRecording().then((st) => setRecording(st.active)).catch(() => {});
-    } else {
-      void featuresApi.startRecording().then((st) => setRecording(st.active)).catch(() => {});
-    }
+    setRecordingError(null);
+    const request = recording ? featuresApi.stopRecording() : featuresApi.startRecording();
+    void request
+      .then((st) => setRecording(st.active))
+      .catch((err) => setRecordingError(err instanceof Error ? err.message : String(err)));
   };
 
   const canUseFiles = effectivePerms.file_transfer;
@@ -1824,15 +1826,15 @@ export function SessionViewport({
         )}
       </div>
 
-      {permError && (
+      {(recordingError || permError) && (
         <div role="alert" className="kc-session-error">
           <AlertCircle size={14} aria-hidden="true" />
-          <span>{permError}</span>
+          <span>{recordingError ? `${t.recordingFailed} ${recordingError}` : permError}</span>
           <button
             type="button"
             className="btn btn-ghost btn-icon"
             style={{ width: 22, height: 22, minWidth: 22, minHeight: 22, color: "inherit" }}
-            onClick={() => setPermError(null)}
+            onClick={() => recordingError ? setRecordingError(null) : setPermError(null)}
             aria-label={t.dismissError}
           >
             <X size={13} />

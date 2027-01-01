@@ -177,6 +177,9 @@ export interface Dictionary {
   testing: string;
   inviteQr: string;
   setActive: string;
+  confirmRemoval: string;
+  startingService: string;
+  recordingFailed: string;
   remove: string;
   verifiedLabel: string;
   rejectedLabel: string;
@@ -509,6 +512,9 @@ const FA: Dictionary = {
   testing: "در حال آزمایش…",
   inviteQr: "کد دعوت تصویری",
   setActive: "فعال‌سازی",
+  confirmRemoval: "حذف شود؟",
+  startingService: "در حال راه‌اندازی…",
+  recordingFailed: "ضبط متوقف شد. فضای دیسک و مجوز نوشتن را بررسی کنید.",
   remove: "حذف",
   verifiedLabel: "تایید شد",
   rejectedLabel: "رد شد",
@@ -840,6 +846,9 @@ const EN: Dictionary = {
   testing: "Testing…",
   inviteQr: "Invite QR",
   setActive: "Set Active",
+  confirmRemoval: "Confirm removal?",
+  startingService: "Starting…",
+  recordingFailed: "Recording stopped. Check disk space and write permissions.",
   remove: "Remove",
   verifiedLabel: "Verified",
   rejectedLabel: "Rejected",

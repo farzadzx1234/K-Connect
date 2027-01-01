@@ -34,3 +34,5 @@ cargo build --release -p kconnect-desktop
 - [ ] Tests pass locally (`cargo test` & `npm run build`).
 - [ ] No hardcoded secrets, tokens, or personal hostnames/IPs.
 - [ ] Updated EN/FA UI text if user-facing strings changed.
+
+For UI regression checks, install Chrome and run `npm --prefix apps/desktop run test:ui` after building. See [the two-guest Windows test](docs/WINDOWS-PAIR.md) for a native session check.

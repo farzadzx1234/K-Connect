@@ -1,3 +1,4 @@
+import { RemoveButton } from "../components/RemoveButton";
 import {
   ArrowLeft,
   ArrowRight,
@@ -7,7 +8,6 @@ import {
   ShieldCheck,
   ShieldQuestion,
   Star,
-  Trash2,
 } from "lucide-react";
 import { useState, type FormEvent } from "react";
 import { featuresApi } from "../features/api";
@@ -277,14 +277,7 @@ export function AddressBookView({
                   <span>{t.connectAction}</span>
                   <ConnectArrow size={14} />
                 </button>
-                <button
-                  type="button"
-                  className="btn btn-ghost btn-icon"
-                  aria-label={`${t.deleteContactAria} ${entry.label}`}
-                  onClick={() => onDelete(entry.device_id)}
-                >
-                  <Trash2 size={15} style={{ color: "var(--status-red-fg)" }} />
-                </button>
+                <RemoveButton compact label={`${t.deleteContactAria} ${entry.label}`} remove={() => onDelete(entry.device_id)} />
               </div>
             </div>
           ))}
