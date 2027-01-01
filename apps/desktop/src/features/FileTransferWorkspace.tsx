@@ -157,6 +157,7 @@ export function FileTransferWorkspace({ session, compact = false }: FileTransfer
       try {
         const res = await featuresApi.listRemoteDir(dirPath);
         if (reqId !== remoteReqSeqRef.current) return;
+        remotePathRef.current = res.path;
         setRemotePath(res.path);
         setRemoteEntries(res.entries);
         if (dirPath === DRIVES_ROOT && !res.error) {
@@ -189,39 +190,45 @@ export function FileTransferWorkspace({ session, compact = false }: FileTransfer
   }, [refreshLocal]);
 
   useEffect(() => {
-    if (canFileTransfer) {
-      if (!remoteFullDriveAccess && isDrivePath(remotePathRef.current)) {
-        setRemotePath("");
-        void refreshRemote("");
-      } else if (!remotePathRef.current) {
-        void refreshRemote("");
-      }
-    } else {
+    if (!canFileTransfer) {
+      prevFullDriveRef.current = false;
+      remotePathRef.current = "";
       setRemoteEntries([]);
       setRemoteDrives([]);
       setRemotePath("");
-    }
-  }, [canFileTransfer, remoteFullDriveAccess, refreshRemote]);
-
-  useEffect(() => {
-    const justEnabledDrives = remoteFullDriveAccess && !prevFullDriveRef.current;
-    prevFullDriveRef.current = remoteFullDriveAccess;
-    if (!canFileTransfer || !remoteFullDriveAccess) {
-      setRemoteDrives([]);
+      setRemoteError(null);
       return;
     }
+
+    if (!remoteFullDriveAccess) {
+      prevFullDriveRef.current = false;
+      setRemoteDrives([]);
+      if (!remotePathRef.current || isDrivePath(remotePathRef.current)) {
+        remotePathRef.current = "";
+        setRemotePath("");
+        void refreshRemote("");
+      }
+      return;
+    }
+
+    const justEnabledDrives = !prevFullDriveRef.current;
+    prevFullDriveRef.current = true;
+
+    if (
+      (justEnabledDrives && (!remotePathRef.current || remotePathRef.current === DRIVES_ROOT)) ||
+      !remotePathRef.current
+    ) {
+      void refreshRemote(DRIVES_ROOT);
+      return;
+    }
+
     let cancelled = false;
     featuresApi
       .listRemoteDir(DRIVES_ROOT)
       .then((res) => {
         if (cancelled) return;
         if (!res.error) {
-          const drives = res.entries.filter((e) => e.is_dir);
-          setRemoteDrives(drives);
-          if (justEnabledDrives && !remotePathRef.current) {
-            setRemotePath(DRIVES_ROOT);
-            setRemoteEntries(drives);
-          }
+          setRemoteDrives(res.entries.filter((e) => e.is_dir));
         } else {
           setRemoteError(res.error);
         }
@@ -235,7 +242,7 @@ export function FileTransferWorkspace({ session, compact = false }: FileTransfer
     return () => {
       cancelled = true;
     };
-  }, [canFileTransfer, remoteFullDriveAccess]);
+  }, [canFileTransfer, remoteFullDriveAccess, refreshRemote]);
 
   useEffect(() => {
     let unsub: (() => void) | undefined;
@@ -489,7 +496,12 @@ export function FileTransferWorkspace({ session, compact = false }: FileTransfer
 
           <div
             className="matte-cell"
-            style={{ maxHeight: compact ? 160 : 240, overflowY: "auto" }}
+            style={{
+              maxHeight: compact ? 160 : 240,
+              overflowY: "auto",
+              opacity: loadingRemote && remoteEntries.length > 0 ? 0.72 : 1,
+              transition: "opacity 120ms ease",
+            }}
           >
             {localEntries.length === 0 ? (
               <div
@@ -525,7 +537,6 @@ export function FileTransferWorkspace({ session, compact = false }: FileTransfer
                     }}
                     disabled={!entry.is_dir}
                     onClick={() => void refreshLocal(joinPath(localPath, entry.name))}
-                    onDoubleClick={() => void refreshLocal(joinPath(localPath, entry.name))}
                   >
                     {entry.is_dir ? (
                       localPath === DRIVES_ROOT ? (
@@ -587,8 +598,13 @@ export function FileTransferWorkspace({ session, compact = false }: FileTransfer
             }}
           >
             <div style={{ minWidth: 0, flex: 1 }}>
-              <div style={{ fontWeight: 600 }}>
-                {isFa ? "فایل‌های دستگاه مقصد" : "Remote Peer Files"}
+              <div style={{ fontWeight: 600, display: "flex", alignItems: "center", gap: 8 }}>
+                <span>{isFa ? "فایل‌های دستگاه مقصد" : "Remote Peer Files"}</span>
+                {loadingRemote && (
+                  <span className="secondary-text" style={{ fontSize: 11, fontWeight: 500 }}>
+                    {isFa ? "در حال بارگذاری…" : "Loading…"}
+                  </span>
+                )}
               </div>
               <div className="secondary-text" style={{ fontSize: 11.5 }}>
                 {canFileTransfer ? (
@@ -765,7 +781,12 @@ export function FileTransferWorkspace({ session, compact = false }: FileTransfer
 
           <div
             className="matte-cell"
-            style={{ maxHeight: compact ? 160 : 240, overflowY: "auto" }}
+            style={{
+              maxHeight: compact ? 160 : 240,
+              overflowY: "auto",
+              opacity: loadingRemote && remoteEntries.length > 0 ? 0.72 : 1,
+              transition: "opacity 120ms ease",
+            }}
           >
             {!canFileTransfer ? (
               <div className="secondary-text" style={{ padding: 16, textAlign: "center" }}>
@@ -812,7 +833,6 @@ export function FileTransferWorkspace({ session, compact = false }: FileTransfer
                     }}
                     disabled={!entry.is_dir}
                     onClick={() => void refreshRemote(joinPath(remotePath, entry.name))}
-                    onDoubleClick={() => void refreshRemote(joinPath(remotePath, entry.name))}
                   >
                     {entry.is_dir ? (
                       remotePath === DRIVES_ROOT ? (

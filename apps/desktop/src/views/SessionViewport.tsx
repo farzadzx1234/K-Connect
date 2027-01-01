@@ -34,7 +34,7 @@ import { featuresApi } from "../features/api";
 import { featureSlots } from "../lib/featureSlots";
 import { useI18n } from "../lib/i18n";
 import { desktopApi } from "../lib/tauri";
-import type { MouseBtn, PermissionProfile, SessionState } from "../lib/types";
+import type { InputEventPayload, MouseBtn, PermissionProfile, SessionState } from "../lib/types";
 
 interface SessionViewportProps {
   session: SessionState;
@@ -481,6 +481,7 @@ export function SessionViewport({
   const fallbackTriggeredRef = useRef(false);
   const lastMoveSentAtRef = useRef(0);
   const heldButtonsRef = useRef<Set<MouseBtn>>(new Set());
+  const inputChainRef = useRef<Promise<void>>(Promise.resolve());
   const nativeGrabActiveRef = useRef(false);
   const grabPausedByEscapeRef = useRef(false);
   const syncGrabRef = useRef<((enable: boolean, resumeFromEscape?: boolean) => void) | null>(null);
@@ -1108,7 +1109,13 @@ export function SessionViewport({
     !effectivePerms.view_only &&
     !session.view_only;
 
-  const activeCanvas = () => (useWebglYuv ? canvasGlRef.current : canvas2dRef.current);
+  const activeCanvas = () => (useWebglYuv && !sharpStillVisible ? canvasGlRef.current : canvas2dRef.current);
+
+  const enqueueInput = (event: InputEventPayload) => {
+    inputChainRef.current = inputChainRef.current
+      .then(() => desktopApi.sendInputEvent(event))
+      .catch(() => {});
+  };
 
   const normalizedCoords = (e: MouseEvent<HTMLCanvasElement>) => {
     const canvas = e.currentTarget;
@@ -1282,12 +1289,13 @@ export function SessionViewport({
     const onKeyDown = (e: globalThis.KeyboardEvent) => dispatchKey(e, true);
     const onKeyUp = (e: globalThis.KeyboardEvent) => dispatchKey(e, false);
     const onWindowMouseUp = (e: globalThis.MouseEvent) => {
+      if (e.target === canvas2dRef.current || e.target === canvasGlRef.current) {
+        return;
+      }
       const btn = mapMouseButton(e.button);
       if (!heldButtonsRef.current.has(btn)) return;
       heldButtonsRef.current.delete(btn);
-      void desktopApi
-        .sendInputEvent({ kind: "mouse_button", button: btn, pressed: false })
-        .catch(() => {});
+      enqueueInput({ kind: "mouse_button", button: btn, pressed: false });
     };
     const onBlur = () => {
       heldButtonsRef.current.clear();
@@ -1344,46 +1352,39 @@ export function SessionViewport({
     }
     const { x, y } = normalizedCoords(e);
     lastMoveSentAtRef.current = performance.now();
-    void desktopApi
-      .sendInputEvent({
-        kind: "mouse_move",
-        x_norm: x,
-        y_norm: y,
-        monitor_id: session.selected_monitor_id,
-      })
-      .catch(() => {});
+    enqueueInput({
+      kind: "mouse_move",
+      x_norm: x,
+      y_norm: y,
+      monitor_id: session.selected_monitor_id,
+    });
     const btn = mapMouseButton(e.button);
     heldButtonsRef.current.add(btn);
-    void desktopApi
-      .sendInputEvent({
-        kind: "mouse_button",
-        button: btn,
-        pressed: true,
-      })
-      .catch(() => {});
+    enqueueInput({
+      kind: "mouse_button",
+      button: btn,
+      pressed: true,
+    });
   };
 
   const handleMouseUp = (e: MouseEvent<HTMLCanvasElement>) => {
     if (!canSendInput) return;
+    const btn = mapMouseButton(e.button);
+    if (!heldButtonsRef.current.has(btn)) return;
+    heldButtonsRef.current.delete(btn);
     const { x, y } = normalizedCoords(e);
     lastMoveSentAtRef.current = performance.now();
-    void desktopApi
-      .sendInputEvent({
-        kind: "mouse_move",
-        x_norm: x,
-        y_norm: y,
-        monitor_id: session.selected_monitor_id,
-      })
-      .catch(() => {});
-    const btn = mapMouseButton(e.button);
-    heldButtonsRef.current.delete(btn);
-    void desktopApi
-      .sendInputEvent({
-        kind: "mouse_button",
-        button: btn,
-        pressed: false,
-      })
-      .catch(() => {});
+    enqueueInput({
+      kind: "mouse_move",
+      x_norm: x,
+      y_norm: y,
+      monitor_id: session.selected_monitor_id,
+    });
+    enqueueInput({
+      kind: "mouse_button",
+      button: btn,
+      pressed: false,
+    });
   };
 
   const handleWheel = (e: WheelEvent<HTMLCanvasElement>) => {

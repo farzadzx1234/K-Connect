@@ -1314,11 +1314,13 @@ impl DesktopAppState {
             (p, tok)
         };
 
-        // If signaling daemon already holds an active connection to this server, ping through it
+        // If signaling daemon already holds an active registered connection to this server, ping through it
         let active_ping_tx = {
             let sig = self.signaling.lock().await;
             sig.as_ref()
-                .filter(|h| h.active_server_id == server_id)
+                .filter(|h| {
+                    h.active_server_id == server_id && h.is_registered.load(Ordering::Acquire)
+                })
                 .map(|h| h.ping_tx.clone())
         };
 

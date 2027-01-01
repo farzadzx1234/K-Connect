@@ -675,6 +675,7 @@ pub async fn handle_incoming_feature_message_inner(
             let allow_full_drives =
                 session_ctx.is_some_and(|(_, p)| p.file_transfer && p.full_drive_access);
             if (path == DRIVES_ROOT_PATH || is_drive_or_absolute_path(&path)) && !allow_full_drives {
+                warn!(path = %path, "Host rejected DirListReq: full_drive_access disabled");
                 let _ = send_encrypted_message(
                     transport,
                     engine,
@@ -689,6 +690,14 @@ pub async fn handle_incoming_feature_message_inner(
             }
             let share_root = resolve_share_root(state).await;
             let resp = list_dir_with_scope(&share_root, &path, allow_full_drives);
+            if let SessionMessage::DirListResp {
+                path: ref resp_path,
+                error: Some(ref err),
+                ..
+            } = resp
+            {
+                warn!(path = %resp_path, err = %err, "Host DirListResp returned error");
+            }
             let _ = send_encrypted_message(transport, engine, &resp).await;
             None
         }
@@ -1563,14 +1572,26 @@ pub async fn list_remote_dir(
     )
     .await
     {
+        warn!(path = %rel, err = %e, "list_remote_dir failed to send DirListReq");
         state.features.dir_list_waiters.lock().await.remove(&rel);
         return Err(e.to_string());
     }
 
-    tokio::time::timeout(Duration::from_secs(10), rx)
-        .await
-        .map_err(|_| "Timed out waiting for remote directory listing.".to_string())?
-        .map_err(|_| "Remote directory request cancelled.".to_string())
+    match tokio::time::timeout(Duration::from_secs(10), rx).await {
+        Ok(Ok(dto)) => Ok(dto),
+        Ok(Err(_)) => Err("Remote directory request cancelled.".to_string()),
+        Err(_) => {
+            warn!(path = %rel, "list_remote_dir timed out waiting for DirListResp");
+            let mut waiters = state.features.dir_list_waiters.lock().await;
+            if let Some(list) = waiters.get_mut(&rel) {
+                list.retain(|tx| !tx.is_closed());
+                if list.is_empty() {
+                    waiters.remove(&rel);
+                }
+            }
+            Err("Timed out waiting for remote directory listing.".to_string())
+        }
+    }
 }
 
 #[tauri::command]
@@ -3049,6 +3070,136 @@ mod tests {
             grant_ev,
             Some(kconnect_core::SessionEvent::PermissionGranted(p)) if p.file_transfer && !p.full_drive_access
         ));
+
+        let _ = state.active_session.lock().await.take();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn host_live_enables_full_drive_access_and_controller_browses_drives_and_subfolders() {
+        let mut initial_perms = PermissionProfile::interactive_default();
+        initial_perms.file_transfer = true;
+        initial_perms.full_drive_access = false;
+        let (dir, state, local_tr, local_eng, peer_tr, peer_eng, tunnel_tx) =
+            setup_loopback_session(false, initial_perms).await;
+
+        let sub_dir = dir.join("drive_browse_sub");
+        std::fs::create_dir_all(&sub_dir).expect("create subfolder");
+        std::fs::write(sub_dir.join("hello.txt"), b"ok").expect("create test file");
+
+        // 1. Initially full_drive_access = false -> DirListReq("__drives__") must be rejected
+        let rem = handle_incoming_feature_message_inner(
+            &state,
+            None,
+            &local_tr,
+            &local_eng,
+            &tunnel_tx,
+            SessionMessage::DirListReq {
+                path: DRIVES_ROOT_PATH.into(),
+            },
+        )
+        .await;
+        assert!(rem.is_none());
+        match recv_peer_message(&peer_tr, &peer_eng).await {
+            SessionMessage::DirListResp { entries, error, .. } => {
+                assert!(entries.is_empty());
+                assert!(error.is_some());
+            }
+            other => panic!("expected DirListResp error when disabled, got {other:?}"),
+        }
+
+        // 2. Host live-enables full_drive_access = true
+        let mut updated = initial_perms;
+        updated.full_drive_access = true;
+        crate::commands::apply_host_permission_update_inner(&state, None, updated)
+            .await
+            .expect("host enables full_drive_access");
+
+        // 3. Controller receives updated PermissionGranted with full_drive_access = true
+        let grant_frame = tokio::time::timeout(Duration::from_secs(2), peer_tr.recv_frame())
+            .await
+            .unwrap()
+            .unwrap();
+        let grant_ev =
+            crate::state::process_incoming_frame_lockfree(&peer_tr, &peer_eng, grant_frame)
+                .await
+                .unwrap();
+        assert!(matches!(
+            grant_ev,
+            Some(kconnect_core::SessionEvent::PermissionGranted(p))
+                if p.file_transfer && p.full_drive_access
+        ));
+
+        // 4. Controller lists "__drives__" -> non-empty Windows logical drives
+        handle_incoming_feature_message_inner(
+            &state,
+            None,
+            &local_tr,
+            &local_eng,
+            &tunnel_tx,
+            SessionMessage::DirListReq {
+                path: DRIVES_ROOT_PATH.into(),
+            },
+        )
+        .await;
+        let first_drive = match recv_peer_message(&peer_tr, &peer_eng).await {
+            SessionMessage::DirListResp {
+                path,
+                entries,
+                error,
+            } => {
+                assert_eq!(path, DRIVES_ROOT_PATH);
+                assert!(error.is_none(), "unexpected drives error: {error:?}");
+                assert!(!entries.is_empty(), "expected at least one logical drive");
+                entries[0].name.clone()
+            }
+            other => panic!("expected DirListResp for __drives__, got {other:?}"),
+        };
+
+        // 5. Controller opens first drive root (e.g. C:\)
+        handle_incoming_feature_message_inner(
+            &state,
+            None,
+            &local_tr,
+            &local_eng,
+            &tunnel_tx,
+            SessionMessage::DirListReq {
+                path: first_drive.clone(),
+            },
+        )
+        .await;
+        match recv_peer_message(&peer_tr, &peer_eng).await {
+            SessionMessage::DirListResp { entries, error, .. } => {
+                assert!(error.is_none(), "unexpected drive root error: {error:?}");
+                assert!(!entries.is_empty(), "expected non-empty entries on {first_drive}");
+            }
+            other => panic!("expected DirListResp for {first_drive}, got {other:?}"),
+        }
+
+        // 6. Controller browses a real subfolder on disk
+        let sub_path = sub_dir.to_string_lossy().into_owned();
+        handle_incoming_feature_message_inner(
+            &state,
+            None,
+            &local_tr,
+            &local_eng,
+            &tunnel_tx,
+            SessionMessage::DirListReq {
+                path: sub_path.clone(),
+            },
+        )
+        .await;
+        match recv_peer_message(&peer_tr, &peer_eng).await {
+            SessionMessage::DirListResp { entries, error, .. } => {
+                assert!(error.is_none(), "unexpected subfolder error: {error:?}");
+                assert!(
+                    entries.iter().any(|e| e.name == "hello.txt" && !e.is_dir),
+                    "expected hello.txt inside {sub_path}, got {entries:?}"
+                );
+            }
+            other => panic!("expected DirListResp for {sub_path}, got {other:?}"),
+        }
 
         let _ = state.active_session.lock().await.take();
         let _ = std::fs::remove_dir_all(&dir);
