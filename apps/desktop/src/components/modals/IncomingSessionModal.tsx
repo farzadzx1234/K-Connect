@@ -177,6 +177,7 @@ export function IncomingSessionModal({
                 <button
                   type="button"
                   role="switch"
+                  data-permission={item.key}
                   aria-checked={on}
                   aria-label={item.label}
                   className="switch"
@@ -233,6 +234,7 @@ export function IncomingSessionModal({
                   <button
                     type="button"
                     role="switch"
+                    data-permission={item.key}
                     aria-checked={on}
                     aria-label={item.label}
                     className="switch"

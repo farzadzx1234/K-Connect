@@ -1,3 +1,4 @@
+import { acceptScreenOnly } from "./screen-only.mjs";
 import assert from "node:assert/strict";
 import { chromium } from "playwright-core";
 
@@ -16,6 +17,7 @@ try {
   // Keep native operations out of this suite. Only capture the arguments sent to IPC.
   await page.addInitScript(() => {
     window.calls = [];
+    if (new URL(location.href).searchParams.has("preview")) return;
     window.__TAURI_INTERNALS__ = {
       transformCallback: () => 1,
       invoke: async (cmd, args) => {
@@ -93,6 +95,20 @@ try {
         await page.locator("dialog[open] .btn-destructive").click();
         assert.equal((await calls(cmd)).length, 1);
       }
+      await page.goto("http://localhost/?preview=incoming&lang=" + lang + "&template=" + template);
+      await page.locator("#inc-title").waitFor();
+      await page.evaluate(() => {
+        window.__TAURI_INTERNALS__ = {
+          invoke: async (cmd, args) => {
+            window.calls.push({ cmd, args });
+            throw new Error("Mock IPC");
+          },
+        };
+      });
+      await acceptScreenOnly(page, "601349537");
+      const { granted } = (await calls("respond_incoming_session")).at(-1).args;
+      assert.deepEqual(Object.keys(granted).filter((key) => granted[key]).sort(),
+        ["view_only", "view_screen"]);
       assert.deepEqual(errors, []);
       console.log("PASS", lang, template);
     }
@@ -100,4 +116,3 @@ try {
 } finally {
   await browser.close();
 }
-

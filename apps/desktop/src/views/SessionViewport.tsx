@@ -1455,11 +1455,11 @@ export function SessionViewport({
 
   const handleToggleRecording = () => {
     if (!effectivePerms.view_screen) return;
-    if (recording) {
-      void featuresApi.stopRecording().then((st) => setRecording(st.active)).catch(() => {});
-    } else {
-      void featuresApi.startRecording().then((st) => setRecording(st.active)).catch(() => {});
-    }
+    setRecordingError(null);
+    const request = recording ? featuresApi.stopRecording() : featuresApi.startRecording();
+    void request
+      .then((st) => setRecording(st.active))
+      .catch((err) => setRecordingError(err instanceof Error ? err.message : String(err)));
   };
 
   const canUseFiles = effectivePerms.file_transfer;

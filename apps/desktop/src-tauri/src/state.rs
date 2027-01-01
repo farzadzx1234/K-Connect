@@ -2290,8 +2290,7 @@ fn spawn_controller_loops(
                                     }
                                     continue;
                                 }
-                                if state.recording_active.load(Ordering::Relaxed)
-                                {
+                                if state.recording_active.load(Ordering::Relaxed) {
                                     let _ = crate::commands_features::update_recording(
                                         &state, &app, Some((timestamp_us, is_keyframe, &data)),
                                     ).await;

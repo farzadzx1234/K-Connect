@@ -148,9 +148,7 @@ export function SettingsView({
                   role="radio"
                   aria-checked={selected}
                   className={`kc-template-card${selected ? " is-selected" : ""}`}
-                  onClick={() => {
-                    onSelectTemplate(opt.id);
-                  }}
+                  onClick={() => onSelectTemplate(opt.id)}
                 >
                   <div className={`kc-template-preview ${opt.previewClass}`} aria-hidden="true">
                     {opt.id === "floating-island" ? (

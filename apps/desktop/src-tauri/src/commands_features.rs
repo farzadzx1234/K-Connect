@@ -2114,7 +2114,8 @@ pub async fn stop_recording(
     state: State<'_, Arc<DesktopAppState>>,
     app: AppHandle,
 ) -> Result<RecordingStatusDto, String> {
-    update_recording(&state, &app, None).await
+    update_recording(&state, &app, None).await?;
+    Ok(RecordingStatusDto { active: false, current_path: None })
 }
 
 /// Serialize state changes with frame writes so a failing writer cannot stop a new recording.
@@ -2122,15 +2123,15 @@ pub(crate) async fn update_recording(
     state: &DesktopAppState,
     app: &AppHandle,
     frame: Option<(u64, bool, &[u8])>,
-) -> Result<RecordingStatusDto, String> {
+) -> Result<(), String> {
     let mut slot = state.recorder.lock().await;
     let mut error = None;
     if let Some((timestamp, keyframe, bytes)) = frame {
         let Some(rec) = slot.as_mut() else {
-            return Ok(RecordingStatusDto { active: false, current_path: None });
+            return Ok(());
         };
         match rec.write_h264_annexb(timestamp, keyframe, bytes) {
-            Ok(()) => return Ok(RecordingStatusDto { active: true, current_path: None }),
+            Ok(()) => return Ok(()),
             Err(err) => error = Some(err.to_string()),
         }
     }
@@ -2142,13 +2143,13 @@ pub(crate) async fn update_recording(
     }
     *state.features.recording_path.lock().await = None;
     let status = RecordingStatusDto { active: false, current_path: None };
-    let _ = app.emit("kconnect://recording-state", status.clone());
+    let _ = app.emit("kconnect://recording-state", status);
     if let Some(err) = error {
         warn!("Recording stopped after a write failure: {err}");
         let _ = app.emit("kconnect://recording-error", &err);
         return Err(err);
     }
-    Ok(status)
+    Ok(())
 }
 
 #[tauri::command]
