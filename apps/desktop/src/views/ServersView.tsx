@@ -1,3 +1,4 @@
+import { RemoveButton } from "../components/RemoveButton";
 import {
   Activity,
   CheckCircle2,
@@ -7,7 +8,6 @@ import {
   Server,
   ShieldAlert,
   ShieldCheck,
-  Trash2,
 } from "lucide-react";
 import { useState, type FormEvent } from "react";
 import { useI18n } from "../lib/i18n";
@@ -76,8 +76,8 @@ export function ServersView({
     setErrorMsg(null);
     setBusy(true);
     try {
-      const p = Number.parseInt(port, 10);
-      if (!Number.isFinite(p) || p < 1 || p > 65535) {
+      const p = Number(port);
+      if (!/^[0-9]+$/.test(port) || !Number.isInteger(p) || p < 1 || p > 65535) {
         throw new Error(t.portError);
       }
       await onAddManual({
@@ -375,15 +375,7 @@ export function ServersView({
                         {t.setActive}
                       </button>
                     )}
-                    <button
-                      type="button"
-                      className="btn btn-destructive"
-                      onClick={() => onRemove(srv.id)}
-                      aria-label={`${t.remove} ${srv.name}`}
-                    >
-                      <Trash2 size={14} />
-                      <span>{t.remove}</span>
-                    </button>
+                    <RemoveButton label={`${t.remove} ${srv.name}`} remove={() => onRemove(srv.id)} />
                   </div>
                 </div>
 

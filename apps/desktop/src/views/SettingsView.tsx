@@ -1,5 +1,5 @@
 import { Check, Globe, LayoutTemplate, Moon, Save, Shield, ShieldAlert, ShieldCheck, ShieldOff, Sun } from "lucide-react";
-import { useEffect, useState, type FormEvent } from "react";
+import { useState, type FormEvent } from "react";
 import { useI18n } from "../lib/i18n";
 import type { AppSettings, FirewallStatus, ServiceStatus, UiTemplate } from "../lib/types";
 
@@ -29,21 +29,35 @@ export function SettingsView({
   onConfigureFirewall,
 }: SettingsViewProps) {
   const { t, lang, setLang } = useI18n();
-  const [draft, setDraft] = useState<AppSettings>(settings);
+  const [changes, setChanges] = useState<Partial<AppSettings>>({});
+  const draft = { ...settings, ...changes };
+  const [bitrate, setBitrate] = useState<string | null>(null);
+  const [starting, setStarting] = useState(false);
+  const [serviceError, setServiceError] = useState("");
   const [saving, setSaving] = useState(false);
   const [savedBanner, setSavedBanner] = useState<string | null>(null);
   const [configuringFw, setConfiguringFw] = useState(false);
 
-  useEffect(() => {
-    setDraft(settings);
-  }, [settings]);
+  const startService = async () => {
+    setStarting(true);
+    setServiceError("");
+    try {
+      await onStartService();
+    } catch (err) {
+      setServiceError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setStarting(false);
+    }
+  };
 
   const handleSubmit = async (e: FormEvent) => {
     e.preventDefault();
     setSaving(true);
     setSavedBanner(null);
     try {
-      await onSaveSettings(draft);
+      await onSaveSettings({ ...draft, max_bitrate_kbps: Number(bitrate ?? draft.max_bitrate_kbps) });
+      setChanges((current) => current === changes ? {} : current);
+      setBitrate((current) => current === bitrate ? null : current);
       setSavedBanner(t.settingsSaved);
     } catch (err) {
       setSavedBanner(err instanceof Error ? err.message : String(err));
@@ -135,7 +149,6 @@ export function SettingsView({
                   aria-checked={selected}
                   className={`kc-template-card${selected ? " is-selected" : ""}`}
                   onClick={() => {
-                    setDraft((prev) => ({ ...prev, ui_template: opt.id }));
                     onSelectTemplate(opt.id);
                   }}
                 >
@@ -210,7 +223,7 @@ export function SettingsView({
                 id="set-name"
                 className="matte-input"
                 value={draft.display_name}
-                onChange={(e) => setDraft({ ...draft, display_name: e.target.value })}
+                onChange={(e) => setChanges({ ...changes, display_name: e.target.value })}
               />
             </div>
             <div>
@@ -222,7 +235,7 @@ export function SettingsView({
                 className="matte-input"
                 value={draft.target_fps}
                 onChange={(e) =>
-                  setDraft({ ...draft, target_fps: Number.parseInt(e.target.value, 10) })
+                  setChanges({ ...changes, target_fps: Number.parseInt(e.target.value, 10) })
                 }
               >
                 <option value={15}>{t.fps15}</option>
@@ -241,13 +254,9 @@ export function SettingsView({
                 max={40000}
                 step={500}
                 className="matte-input mono"
-                value={draft.max_bitrate_kbps}
-                onChange={(e) =>
-                  setDraft({
-                    ...draft,
-                    max_bitrate_kbps: Number.parseInt(e.target.value, 10) || 16000,
-                  })
-                }
+                required
+                value={bitrate ?? draft.max_bitrate_kbps}
+                onChange={(e) => setBitrate(e.target.value)}
               />
             </div>
             <div>
@@ -260,8 +269,8 @@ export function SettingsView({
                 placeholder={t.shareRootPlaceholder}
                 value={draft.share_root_dir ?? ""}
                 onChange={(e) =>
-                  setDraft({
-                    ...draft,
+                  setChanges({
+                    ...changes,
                     share_root_dir: e.target.value.trim() || null,
                   })
                 }
@@ -287,7 +296,7 @@ export function SettingsView({
                 aria-label={t.lanToggleTitle}
                 className="switch"
                 onClick={() =>
-                  setDraft({ ...draft, lan_discovery_enabled: !draft.lan_discovery_enabled })
+                  setChanges({ ...changes, lan_discovery_enabled: !draft.lan_discovery_enabled })
                 }
               >
                 <span className="switch-thumb" />
@@ -315,7 +324,7 @@ export function SettingsView({
                 aria-label={t.privacyToggleTitle}
                 className="switch"
                 onClick={() =>
-                  setDraft({ ...draft, privacy_on_unattended: !draft.privacy_on_unattended })
+                  setChanges({ ...changes, privacy_on_unattended: !draft.privacy_on_unattended })
                 }
               >
                 <span className="switch-thumb" />
@@ -343,8 +352,8 @@ export function SettingsView({
                 aria-label={t.tunnelToggleTitle}
                 className="switch"
                 onClick={() =>
-                  setDraft({
-                    ...draft,
+                  setChanges({
+                    ...changes,
                     allow_private_tunnel_targets: !draft.allow_private_tunnel_targets,
                   })
                 }
@@ -374,8 +383,8 @@ export function SettingsView({
                 aria-label={t.fullDriveDefaultTitle}
                 className="switch"
                 onClick={() =>
-                  setDraft({
-                    ...draft,
+                  setChanges({
+                    ...changes,
                     default_full_drive_access: !(draft.default_full_drive_access ?? false),
                   })
                 }
@@ -469,9 +478,10 @@ export function SettingsView({
                   <span>{serviceStatus.installed ? t.serviceStopped : t.serviceNotInstalled}</span>
                 </span>
               )}
+              {serviceError && <span role="alert">{serviceError}</span>}
               {!serviceStatus.running_as_system && (
-                <button type="button" className="btn btn-secondary" onClick={onStartService}>
-                  {t.startService}
+                <button type="button" className="btn btn-secondary" disabled={starting} onClick={startService}>
+                  {starting ? t.startingService : t.startService}
                 </button>
               )}
             </div>

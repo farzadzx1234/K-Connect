@@ -67,9 +67,17 @@ export function DeskView({
   const ConnectArrow = dir === "rtl" ? ArrowLeft : ArrowRight;
   const RowChevron = dir === "rtl" ? ChevronLeft : ChevronRight;
 
-  const [remoteTarget, setRemoteTarget] = useState("");
+  const [remoteTarget, updateTarget] = useState("");
   const [showRemotePw, setShowRemotePw] = useState(false);
   const [remotePw, setRemotePw] = useState("");
+  const setRemoteTarget = (next: string) => {
+    if (next !== remoteTarget) setRemotePw("");
+    updateTarget(next);
+  };
+  const toggleRemotePassword = () => {
+    setRemotePw("");
+    setShowRemotePw((visible) => !visible);
+  };
   const remoteInputRef = useRef<HTMLInputElement | null>(null);
 
   const allPeers: Array<{
@@ -131,7 +139,7 @@ export function DeskView({
       remoteInputRef.current?.focus();
       return;
     }
-    onConnect(target, remotePw.trim() || undefined);
+    onConnect(target, showRemotePw && remotePw ? remotePw : undefined);
   };
 
   if (template === "porcelain-studio") {
@@ -220,7 +228,7 @@ export function DeskView({
                   color: showRemotePw ? "var(--accent-text)" : "var(--label-2)",
                   borderColor: showRemotePw ? "var(--border-accent)" : "var(--separator)",
                 }}
-                onClick={() => setShowRemotePw((v) => !v)}
+                onClick={toggleRemotePassword}
                 title={t.passwordToggleTitle}
                 aria-label={t.passwordToggleTitle}
               >
@@ -493,7 +501,7 @@ export function DeskView({
                   color: showRemotePw ? "var(--accent-text)" : "var(--label-2)",
                   borderColor: showRemotePw ? "var(--border-accent)" : "var(--separator)",
                 }}
-                onClick={() => setShowRemotePw((v) => !v)}
+                onClick={toggleRemotePassword}
                 title={t.passwordToggleTitle}
                 aria-label={t.passwordToggleTitle}
               >

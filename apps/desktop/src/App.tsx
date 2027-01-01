@@ -383,6 +383,7 @@ export function App() {
     let unsub: (() => void) | undefined;
     desktopApi
       .subscribeEvents({
+        onRecordingError: (err) => setBannerError(`${t.recordingFailed} ${err}`),
         onSessionState: (next) => {
           const prev = prevSessionStateRef.current;
           prevSessionStateRef.current = next.state;
@@ -419,7 +420,7 @@ export function App() {
     return () => {
       unsub?.();
     };
-  }, [refreshAll]);
+  }, [refreshAll, t.recordingFailed]);
 
   const activeServer = useMemo(
     () => servers.find((s) => s.is_active) ?? null,

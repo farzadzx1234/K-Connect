@@ -2291,9 +2291,10 @@ fn spawn_controller_loops(
                                     continue;
                                 }
                                 if state.recording_active.load(Ordering::Relaxed)
-                                    && let Some(rec) = state.recorder.lock().await.as_mut()
                                 {
-                                    let _ = rec.write_h264_annexb(timestamp_us, is_keyframe, &data);
+                                    let _ = crate::commands_features::update_recording(
+                                        &state, &app, Some((timestamp_us, is_keyframe, &data)),
+                                    ).await;
                                 }
                                 if state.video_prefer_h264.load(Ordering::Acquire) {
                                     if let Ok(ch_guard) = state.video_channel.lock()
@@ -2427,6 +2428,7 @@ fn spawn_controller_loops(
 #[cfg(windows)]
 #[allow(clippy::too_many_arguments)]
 fn start_host_video_worker(
+    app: AppHandle,
     state: Arc<DesktopAppState>,
     transport: SessionTransport,
     engine: Arc<Mutex<SessionEngine>>,
@@ -2623,9 +2625,10 @@ fn start_host_video_worker(
                     if state.recording_active.load(Ordering::Relaxed)
                         && let SessionMessage::VideoFrame { is_keyframe, timestamp_us, codec, ref data, .. } = msg
                         && codec == kconnect_proto::VideoCodec::H264
-                        && let Some(rec) = state.recorder.lock().await.as_mut()
                     {
-                        let _ = rec.write_h264_annexb(timestamp_us, is_keyframe, data);
+                        let _ = crate::commands_features::update_recording(
+                            &state, &app, Some((timestamp_us, is_keyframe, data)),
+                        ).await;
                     }
                     if let Err(e) = send_encrypted_message(&transport, &engine, &msg).await {
                         warn!("Host video worker send failed: {e}");
@@ -2766,6 +2769,7 @@ async fn spawn_host_loops(
     #[cfg(windows)]
     let (mut video_stop_tx, mut video_latest_slot) = if initial_permissions.view_screen {
         match start_host_video_worker(
+            app.clone(),
             Arc::clone(&state),
             transport.clone(),
             Arc::clone(&engine),
@@ -2882,6 +2886,7 @@ async fn spawn_host_loops(
                                 .map(|g| *g)
                                 .unwrap_or((base_bitrate, base_fps, base_max_width));
                             if let Some((tx, slot)) = start_host_video_worker(
+                                app.clone(),
                                 Arc::clone(&state),
                                 transport.clone(),
                                 Arc::clone(&engine),

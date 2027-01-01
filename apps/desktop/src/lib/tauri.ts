@@ -307,6 +307,7 @@ export const desktopApi = {
   },
 
   async subscribeEvents(handlers: {
+    onRecordingError?: (error: string) => void;
     onSessionState?: (state: SessionState) => void;
     onIncomingSession?: (payload: IncomingSessionPayload) => void;
     onTofuKeyChanged?: (payload: TofuKeyChangedPayload) => void;
@@ -316,6 +317,11 @@ export const desktopApi = {
   }): Promise<() => void> {
     if (!isTauriRuntime()) return () => {};
     const unlisteners: UnlistenFn[] = [];
+    if (handlers.onRecordingError) {
+      unlisteners.push(await listen<string>("kconnect://recording-error", (e) =>
+        handlers.onRecordingError?.(e.payload)
+      ));
+    }
     if (handlers.onSessionState) {
       unlisteners.push(
         await listen<SessionState>("kconnect://session-state", (e) =>
