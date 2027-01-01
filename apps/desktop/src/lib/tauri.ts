@@ -221,6 +221,9 @@ export const desktopApi = {
         privacy_on_unattended: false,
         lan_discovery_enabled: true,
         default_full_drive_access: false,
+        ui_template: "floating-island",
+        theme: "dark",
+        language: "fa",
         schema_version: 2,
         preferred_ciphers: ["ChaCha20Poly1305", "Aes256Gcm"],
       };
@@ -272,7 +275,8 @@ export const desktopApi = {
 
   async attachVideoChannel(
     onFrame: (packet: ArrayBuffer) => void,
-    preferH264 = false
+    preferH264 = false,
+    preferYuv = false
   ): Promise<void> {
     if (!isTauriRuntime()) return;
     const channel = new Channel<ArrayBuffer>();
@@ -285,7 +289,7 @@ export const desktopApi = {
         onFrame(copy as ArrayBuffer);
       }
     };
-    return callTauri("attach_video_channel", { channel, preferH264 });
+    return callTauri("attach_video_channel", { channel, preferH264, preferYuv });
   },
 
   async subscribeEvents(handlers: {

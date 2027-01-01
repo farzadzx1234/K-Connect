@@ -233,7 +233,8 @@ impl FeatureHub {
             }
         }
         for tid in active_ids {
-            if let Some(mut item) = self.transfers.lock().await.get(&tid).cloned() {
+            let item_opt = self.transfers.lock().await.get(&tid).cloned();
+            if let Some(mut item) = item_opt {
                 item.status = "cancelled".into();
                 item.error = Some("File transfer permission revoked".into());
                 upsert_transfer_and_emit_opt(state, app, item).await;
@@ -259,12 +260,14 @@ impl FeatureHub {
         }
         for tid in oos_ids {
             state.file_transfers.lock().await.cancel(tid);
-            if let Some(tx) = self.transfer_cancel_txs.lock().await.remove(&tid) {
+            let cancel_tx_opt = self.transfer_cancel_txs.lock().await.remove(&tid);
+            if let Some(tx) = cancel_tx_opt {
                 let _ = tx.send(true);
             }
             self.transfer_ack_txs.lock().await.remove(&tid);
             self.pending_pulls.lock().await.remove(&tid);
-            if let Some(mut item) = self.transfers.lock().await.get(&tid).cloned()
+            let item_opt = self.transfers.lock().await.get(&tid).cloned();
+            if let Some(mut item) = item_opt
                 && matches!(item.status.as_str(), "offered" | "transferring")
             {
                 item.status = "cancelled".into();
@@ -417,7 +420,8 @@ fn spawn_outgoing_chunk_pump(
                 Ok(Some(m)) => m,
                 Ok(None) => break,
                 Err(e) => {
-                    if let Some(mut item) = state.features.transfers.lock().await.get(&transfer_id).cloned() {
+                    let item_opt = state.features.transfers.lock().await.get(&transfer_id).cloned();
+                    if let Some(mut item) = item_opt {
                         item.status = "failed".into();
                         item.error = Some(e.to_string());
                         upsert_transfer_and_emit_opt(&state, app.as_ref(), item).await;
@@ -428,7 +432,8 @@ fn spawn_outgoing_chunk_pump(
 
             let send_res = send_encrypted_message(&transport, &engine, &chunk_msg).await;
             if let Err(e) = send_res {
-                if let Some(mut item) = state.features.transfers.lock().await.get(&transfer_id).cloned() {
+                let item_opt = state.features.transfers.lock().await.get(&transfer_id).cloned();
+                if let Some(mut item) = item_opt {
                     item.status = "failed".into();
                     item.error = Some(e.to_string());
                     upsert_transfer_and_emit_opt(&state, app.as_ref(), item).await;
@@ -443,9 +448,8 @@ fn spawn_outgoing_chunk_pump(
             };
             match ack_res {
                 Ok(Some((next_offset, complete, verified_ok))) => {
-                    if let Some(mut item) =
-                        state.features.transfers.lock().await.get(&transfer_id).cloned()
-                    {
+                    let item_opt = state.features.transfers.lock().await.get(&transfer_id).cloned();
+                    if let Some(mut item) = item_opt {
                         item.transferred_bytes = next_offset;
                         if complete {
                             item.blake3_verified = verified_ok;
@@ -465,9 +469,8 @@ fn spawn_outgoing_chunk_pump(
                     }
                 }
                 _ => {
-                    if let Some(mut item) =
-                        state.features.transfers.lock().await.get(&transfer_id).cloned()
-                    {
+                    let item_opt = state.features.transfers.lock().await.get(&transfer_id).cloned();
+                    if let Some(mut item) = item_opt {
                         item.status = "failed".into();
                         item.error = Some("Timed out waiting for chunk acknowledgment".into());
                         upsert_transfer_and_emit_opt(&state, app.as_ref(), item).await;
@@ -897,8 +900,8 @@ pub async fn handle_incoming_feature_message_inner(
                     .lock()
                     .await
                     .remove(&transfer_id);
-                if let Some(mut item) = state.features.transfers.lock().await.get(&transfer_id).cloned()
-                {
+                let item_opt = state.features.transfers.lock().await.get(&transfer_id).cloned();
+                if let Some(mut item) = item_opt {
                     item.status = "cancelled".into();
                     item.error = Some("Full drive access revoked by host".into());
                     upsert_transfer_and_emit_opt(state, app, item).await;
@@ -920,9 +923,8 @@ pub async fn handle_incoming_feature_message_inner(
             };
             match resume_res {
                 Ok(()) => {
-                    if let Some(mut item) =
-                        state.features.transfers.lock().await.get(&transfer_id).cloned()
-                    {
+                    let item_opt = state.features.transfers.lock().await.get(&transfer_id).cloned();
+                    if let Some(mut item) = item_opt {
                         item.transferred_bytes = start_offset;
                         item.status = if item.total_bytes == 0 {
                             "verified".into()
@@ -1019,8 +1021,8 @@ pub async fn handle_incoming_feature_message_inner(
                     .lock()
                     .await
                     .remove(&transfer_id);
-                if let Some(mut item) = state.features.transfers.lock().await.get(&transfer_id).cloned()
-                {
+                let item_opt = state.features.transfers.lock().await.get(&transfer_id).cloned();
+                if let Some(mut item) = item_opt {
                     item.status = "cancelled".into();
                     item.error = Some("Full drive access revoked by host".into());
                     upsert_transfer_and_emit_opt(state, app, item).await;
@@ -1057,9 +1059,8 @@ pub async fn handle_incoming_feature_message_inner(
                                 .await
                                 .remove(&transfer_id);
                         }
-                        if let Some(mut item) =
-                            state.features.transfers.lock().await.get(&transfer_id).cloned()
-                        {
+                        let item_opt = state.features.transfers.lock().await.get(&transfer_id).cloned();
+                        if let Some(mut item) = item_opt {
                             item.transferred_bytes = next_offset;
                             if complete {
                                 item.blake3_verified = verified_ok;
@@ -1084,9 +1085,8 @@ pub async fn handle_incoming_feature_message_inner(
                         .lock()
                         .await
                         .remove(&transfer_id);
-                    if let Some(mut item) =
-                        state.features.transfers.lock().await.get(&transfer_id).cloned()
-                    {
+                    let item_opt = state.features.transfers.lock().await.get(&transfer_id).cloned();
+                    if let Some(mut item) = item_opt {
                         item.status = "failed".into();
                         item.error = Some(e.to_string());
                         upsert_transfer_and_emit_opt(state, app, item).await;
@@ -1128,14 +1128,14 @@ pub async fn handle_incoming_feature_message_inner(
                 .cloned();
             if let Some(tx) = tx_opt {
                 let _ = tx.send((next_offset, complete, verified_ok)).await;
-            } else if complete
-                && let Some(mut item) =
-                    state.features.transfers.lock().await.get(&transfer_id).cloned()
-            {
-                item.transferred_bytes = next_offset;
-                item.blake3_verified = verified_ok;
-                item.status = if verified_ok { "verified" } else { "failed" }.into();
-                upsert_transfer_and_emit_opt(state, app, item).await;
+            } else if complete {
+                let item_opt = state.features.transfers.lock().await.get(&transfer_id).cloned();
+                if let Some(mut item) = item_opt {
+                    item.transferred_bytes = next_offset;
+                    item.blake3_verified = verified_ok;
+                    item.status = if verified_ok { "verified" } else { "failed" }.into();
+                    upsert_transfer_and_emit_opt(state, app, item).await;
+                }
             }
             None
         }
@@ -1145,13 +1145,13 @@ pub async fn handle_incoming_feature_message_inner(
             reason,
         } => {
             state.file_transfers.lock().await.cancel(transfer_id);
-            if let Some(cancel_tx) = state
+            let cancel_tx_opt = state
                 .features
                 .transfer_cancel_txs
                 .lock()
                 .await
-                .remove(&transfer_id)
-            {
+                .remove(&transfer_id);
+            if let Some(cancel_tx) = cancel_tx_opt {
                 let _ = cancel_tx.send(true);
             }
             state
@@ -1166,7 +1166,8 @@ pub async fn handle_incoming_feature_message_inner(
                 .lock()
                 .await
                 .remove(&transfer_id);
-            if let Some(mut item) = state.features.transfers.lock().await.get(&transfer_id).cloned() {
+            let item_opt = state.features.transfers.lock().await.get(&transfer_id).cloned();
+            if let Some(mut item) = item_opt {
                 item.status = "cancelled".into();
                 item.error = Some(reason);
                 upsert_transfer_and_emit_opt(state, app, item).await;
@@ -1258,29 +1259,31 @@ pub async fn handle_incoming_feature_message_inner(
             ok,
             error,
         } => {
-            if !ok && let Some(lid) = state
-                .features
-                .tunnel_conn_to_listener
-                .lock()
-                .await
-                .get(&tunnel_id)
-                .copied()
-            {
-                if let Some(h) = state.features.tunnel_listeners.lock().await.get_mut(&lid) {
-                    h.info.last_error = error.clone();
-                }
-                if let Some(ah) = app {
-                    emit_tunnel_snapshot(state, ah).await;
+            if !ok {
+                let lid_opt = state
+                    .features
+                    .tunnel_conn_to_listener
+                    .lock()
+                    .await
+                    .get(&tunnel_id)
+                    .copied();
+                if let Some(lid) = lid_opt {
+                    if let Some(h) = state.features.tunnel_listeners.lock().await.get_mut(&lid) {
+                        h.info.last_error = error.clone();
+                    }
+                    if let Some(ah) = app {
+                        emit_tunnel_snapshot(state, ah).await;
+                    }
                 }
             }
-            if let Some(tx) = state
+            let conn_tx_opt = state
                 .features
                 .tunnel_conns
                 .lock()
                 .await
                 .get(&tunnel_id)
-                .cloned()
-            {
+                .cloned();
+            if let Some(tx) = conn_tx_opt {
                 let _ = tx.send(TunnelConnEvent::OpenAck { ok, error }).await;
             }
             None
@@ -1335,7 +1338,8 @@ pub async fn handle_incoming_feature_message_inner(
 
         SessionMessage::TunnelClose { tunnel_id, reason } => {
             state.tunnels.lock().await.close_tunnel(tunnel_id);
-            if let Some(tx) = state.features.tunnel_conns.lock().await.remove(&tunnel_id) {
+            let tx_opt = state.features.tunnel_conns.lock().await.remove(&tunnel_id);
+            if let Some(tx) = tx_opt {
                 let _ = tx.send(TunnelConnEvent::Close(reason)).await;
             }
             None
@@ -1763,7 +1767,8 @@ pub async fn cancel_file_transfer(
         .await
         .remove(&transfer_id);
 
-    if let Some(mut item) = state.features.transfers.lock().await.get(&transfer_id).cloned() {
+    let item_opt = state.features.transfers.lock().await.get(&transfer_id).cloned();
+    if let Some(mut item) = item_opt {
         item.status = "cancelled".into();
         item.error = Some("Cancelled by user".into());
         upsert_transfer_and_emit(&state, &app, item).await;
@@ -2176,34 +2181,36 @@ pub async fn manage_tunnel(
                 None
             };
 
-            if let Some(lid) = target_lid
-                && let Some(handle) = state.features.tunnel_listeners.lock().await.remove(&lid)
-            {
-                let _ = handle.shutdown_tx.send(true);
-                let conn_ids: Vec<u32> = state
-                    .features
-                    .tunnel_conn_to_listener
-                    .lock()
-                    .await
-                    .iter()
-                    .filter(|(_, l)| **l == lid)
-                    .map(|(cid, _)| *cid)
-                    .collect();
-                for cid in conn_ids {
-                    state.features.tunnel_conn_to_listener.lock().await.remove(&cid);
-                    if let Some(tx) = state.features.tunnel_conns.lock().await.remove(&cid) {
-                        let _ = tx.send(TunnelConnEvent::Close(Some("Listener closed".into()))).await;
-                    }
-                    if let Ok((tr, eng)) = active_transport_and_engine(&state).await {
-                        let _ = send_encrypted_message(
-                            &tr,
-                            &eng,
-                            &SessionMessage::TunnelClose {
-                                tunnel_id: cid,
-                                reason: Some("Listener closed".into()),
-                            },
-                        )
-                        .await;
+            if let Some(lid) = target_lid {
+                let handle_opt = state.features.tunnel_listeners.lock().await.remove(&lid);
+                if let Some(handle) = handle_opt {
+                    let _ = handle.shutdown_tx.send(true);
+                    let conn_ids: Vec<u32> = state
+                        .features
+                        .tunnel_conn_to_listener
+                        .lock()
+                        .await
+                        .iter()
+                        .filter(|(_, l)| **l == lid)
+                        .map(|(cid, _)| *cid)
+                        .collect();
+                    for cid in conn_ids {
+                        state.features.tunnel_conn_to_listener.lock().await.remove(&cid);
+                        let tx_opt = state.features.tunnel_conns.lock().await.remove(&cid);
+                        if let Some(tx) = tx_opt {
+                            let _ = tx.send(TunnelConnEvent::Close(Some("Listener closed".into()))).await;
+                        }
+                        if let Ok((tr, eng)) = active_transport_and_engine(&state).await {
+                            let _ = send_encrypted_message(
+                                &tr,
+                                &eng,
+                                &SessionMessage::TunnelClose {
+                                    tunnel_id: cid,
+                                    reason: Some("Listener closed".into()),
+                                },
+                            )
+                            .await;
+                        }
                     }
                 }
             }

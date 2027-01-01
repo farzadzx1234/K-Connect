@@ -1,4 +1,12 @@
-import { LayoutGrid, List } from "lucide-react";
+import {
+  BookUser,
+  ChevronDown,
+  FolderSync,
+  MessageSquare,
+  Video,
+} from "lucide-react";
+import { useEffect, useRef, useState } from "react";
+import kconnectLogo from "../assets/kconnect-logo.png";
 import { useI18n } from "../lib/i18n";
 import type { NavTab } from "../lib/types";
 
@@ -14,50 +22,52 @@ interface SidebarProps {
   serverCount: number;
 }
 
-export function BrandMark({ size = 24 }: { size?: number }) {
+export function BrandMark({ size = 28 }: { size?: number }) {
   return (
-    <svg
+    <img
+      src={kconnectLogo}
       width={size}
       height={size}
-      viewBox="0 0 32 32"
-      fill="none"
-      style={{
-        width: size,
-        height: size,
-        borderRadius: Math.round(size * 0.24),
-        display: "block",
-        flexShrink: 0,
-      }}
+      alt=""
       aria-hidden="true"
-    >
-      <rect width="32" height="32" rx="7" fill="#85CED1" />
-      <path
-        d="M10.5 8.5V23.5M21.5 8.5L13.2 16L21.5 23.5"
-        stroke="#0B2224"
-        strokeWidth="3.3"
-        strokeLinecap="round"
-        strokeLinejoin="round"
-      />
-      <circle cx="22.8" cy="16" r="2.1" fill="#0B2224" />
-    </svg>
+      className="kc-brand-logo"
+      style={{ width: size, height: size }}
+    />
   );
 }
 
-/** Single flat navigation strip with every section directly accessible (zero nesting) */
+/** Floating segmented navigation pill — primary tabs + compact overflow menu for all 8 views */
 export function Sidebar({
   activeTab,
-  viewMode,
   onSelectTab,
   onSelectOverviewFilter,
-  onToggleViewMode,
   lanPeerCount,
   serverCount,
 }: SidebarProps) {
-  const { lang } = useI18n();
+  const { t, lang } = useI18n();
+  const [moreOpen, setMoreOpen] = useState(false);
+  const moreRef = useRef<HTMLDivElement | null>(null);
 
-  const tabs: Array<{ id: NavTab; label: string; badge?: number }> = [
+  useEffect(() => {
+    if (!moreOpen) return;
+    const onDown = (e: MouseEvent) => {
+      if (moreRef.current && !moreRef.current.contains(e.target as Node)) {
+        setMoreOpen(false);
+      }
+    };
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setMoreOpen(false);
+    };
+    document.addEventListener("mousedown", onDown);
+    document.addEventListener("keydown", onKey);
+    return () => {
+      document.removeEventListener("mousedown", onDown);
+      document.removeEventListener("keydown", onKey);
+    };
+  }, [moreOpen]);
+
+  const primaryTabs: Array<{ id: NavTab; label: string; badge?: number }> = [
     { id: "desk", label: lang === "fa" ? "خانه" : "Home" },
-    { id: "address_book", label: lang === "fa" ? "دفترچه آدرس" : "Address Book" },
     {
       id: "lan",
       label: lang === "fa" ? "شبکه محلی" : "LAN",
@@ -68,17 +78,23 @@ export function Sidebar({
       label: lang === "fa" ? "سرورها" : "Servers",
       badge: serverCount > 0 ? serverCount : undefined,
     },
-    { id: "files", label: lang === "fa" ? "فایل‌ها" : "Files" },
-    { id: "recordings", label: lang === "fa" ? "ضبط‌ها" : "Recordings" },
-    { id: "chat", label: lang === "fa" ? "گفتگو" : "Chat" },
     { id: "settings", label: lang === "fa" ? "تنظیمات" : "Settings" },
   ];
 
+  const secondaryTabs: Array<{ id: NavTab; label: string; icon: typeof BookUser }> = [
+    { id: "address_book", label: t.navAddressBook, icon: BookUser },
+    { id: "files", label: t.navFiles, icon: FolderSync },
+    { id: "recordings", label: t.navRecordings, icon: Video },
+    { id: "chat", label: t.navChat, icon: MessageSquare },
+  ];
+
+  const activeSecondary = secondaryTabs.find((item) => item.id === activeTab);
+
   return (
-    <nav className="kc-tabs-row" aria-label={lang === "fa" ? "منوی اصلی" : "Primary Navigation"}>
-      <div className="kc-tabs-inner">
-        <div className="kc-tabs-list" role="tablist">
-          {tabs.map((tab) => {
+    <nav className="kc-nav-center" aria-label={lang === "fa" ? "منوی اصلی" : "Primary Navigation"}>
+      <div className="kc-nav-pill-anchor" ref={moreRef}>
+        <div className="kc-nav-pill" role="tablist">
+          {primaryTabs.map((tab) => {
             const active = activeTab === tab.id;
             return (
               <button
@@ -86,41 +102,52 @@ export function Sidebar({
                 type="button"
                 role="tab"
                 aria-selected={active}
-                className={`kc-tab${active ? " active" : ""}`}
+                className={`kc-nav-seg${active ? " active" : ""}`}
                 onClick={() => {
+                  setMoreOpen(false);
                   if (tab.id === "desk") onSelectOverviewFilter("all");
                   onSelectTab(tab.id);
                 }}
               >
                 <span>{tab.label}</span>
-                {tab.badge !== undefined && (
-                  <span className="kc-tab-badge">{tab.badge}</span>
-                )}
+                {tab.badge !== undefined && <span className="kc-tab-badge">{tab.badge}</span>}
               </button>
             );
           })}
+
+          <button
+            type="button"
+            className={`kc-nav-seg${activeSecondary ? " active" : ""}`}
+            aria-expanded={moreOpen}
+            aria-haspopup="menu"
+            onClick={() => setMoreOpen((v) => !v)}
+          >
+            <span>{activeSecondary ? activeSecondary.label : t.moreToolsBtn}</span>
+            <ChevronDown size={13} aria-hidden="true" />
+          </button>
         </div>
 
-        {activeTab === "desk" && (
-          <div className="kc-view-switch" role="group" aria-label={lang === "fa" ? "نحوه نمایش" : "View mode"}>
-            <button
-              type="button"
-              className={`kc-view-btn${viewMode === "grid" ? " active" : ""}`}
-              onClick={() => onToggleViewMode("grid")}
-              aria-label={lang === "fa" ? "نمای کارتی" : "Grid view"}
-              title={lang === "fa" ? "نمای کارتی" : "Grid view"}
-            >
-              <LayoutGrid size={13} />
-            </button>
-            <button
-              type="button"
-              className={`kc-view-btn${viewMode === "list" ? " active" : ""}`}
-              onClick={() => onToggleViewMode("list")}
-              aria-label={lang === "fa" ? "نمای فهرستی" : "List view"}
-              title={lang === "fa" ? "نمای فهرستی" : "List view"}
-            >
-              <List size={13} />
-            </button>
+        {moreOpen && (
+          <div className="glass-chrome kc-nav-popover" role="menu">
+            {secondaryTabs.map((item) => {
+              const Icon = item.icon;
+              const active = activeTab === item.id;
+              return (
+                <button
+                  key={item.id}
+                  type="button"
+                  role="menuitem"
+                  className={`kc-nav-popover-item${active ? " active" : ""}`}
+                  onClick={() => {
+                    setMoreOpen(false);
+                    onSelectTab(item.id);
+                  }}
+                >
+                  <Icon size={14} aria-hidden="true" />
+                  <span>{item.label}</span>
+                </button>
+              );
+            })}
           </div>
         )}
       </div>

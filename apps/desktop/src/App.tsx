@@ -1,13 +1,13 @@
 import { AlertCircle, CheckCircle2, KeyRound, Loader2, X } from "lucide-react";
 import { Component, useCallback, useEffect, useMemo, useRef, useState, type ErrorInfo, type FormEvent, type ReactNode } from "react";
-import { Sidebar, type OverviewFilter } from "./components/Sidebar";
+import { type OverviewFilter } from "./components/Sidebar";
 import { TopToolbar } from "./components/TopToolbar";
 import { IncomingSessionModal } from "./components/modals/IncomingSessionModal";
 import { InviteQrModal } from "./components/modals/InviteQrModal";
 import { SafetyNumberModal } from "./components/modals/SafetyNumberModal";
 import { TofuAlertModal } from "./components/modals/TofuAlertModal";
 import { useI18n } from "./lib/i18n";
-import { desktopApi } from "./lib/tauri";
+import { desktopApi, isTauriRuntime } from "./lib/tauri";
 import type {
   AddressBookEntry,
   AppSettings,
@@ -23,6 +23,7 @@ import type {
   ServiceStatus,
   SessionState,
   TofuKeyChangedPayload,
+  UiTemplate,
 } from "./lib/types";
 import { AddressBookView } from "./views/AddressBookView";
 import { DeskView } from "./views/DeskView";
@@ -33,6 +34,7 @@ import { SessionViewport } from "./views/SessionViewport";
 import { SettingsView } from "./views/SettingsView";
 
 const STORAGE_THEME_KEY = "kconnect.theme";
+const STORAGE_TEMPLATE_KEY = "kconnect.template";
 
 interface ViewportErrorBoundaryProps {
   isFa: boolean;
@@ -91,23 +93,35 @@ class SessionViewportErrorBoundary extends Component<
 }
 
 export function App() {
-  const { t, lang } = useI18n();
+  const { t, lang, setLang } = useI18n();
   const isFa = lang === "fa";
   const initialParams =
     typeof window !== "undefined" ? new URLSearchParams(window.location.search) : null;
+  const queryTemplate = initialParams?.get("template");
+  const queryTheme = initialParams?.get("theme");
+  const queryLang = initialParams?.get("lang");
+  const queryPreview = initialParams?.get("preview");
+
   const [activeTab, setActiveTab] = useState<NavTab>(
     () => (initialParams?.get("tab") as NavTab | null) ?? "desk"
   );
-  const [theme, setTheme] = useState<"light" | "dark">(() => {
-    if (initialParams) {
-      const qTheme = initialParams.get("theme");
-      if (qTheme === "light" || qTheme === "dark") return qTheme;
+  const [template, setTemplate] = useState<UiTemplate>(() => {
+    if (queryTemplate === "floating-island" || queryTemplate === "porcelain-studio") {
+      return queryTemplate;
     }
+    if (typeof window !== "undefined") {
+      const saved = window.localStorage.getItem(STORAGE_TEMPLATE_KEY);
+      if (saved === "floating-island" || saved === "porcelain-studio") return saved;
+    }
+    return "floating-island";
+  });
+  const [theme, setTheme] = useState<"light" | "dark">(() => {
+    if (queryTheme === "light" || queryTheme === "dark") return queryTheme;
     if (typeof window !== "undefined") {
       const saved = window.localStorage.getItem(STORAGE_THEME_KEY);
       if (saved === "light" || saved === "dark") return saved;
     }
-    return "dark"; // Minimal AnyDesk-style dark default with 2027 Aqua Splash accent
+    return "dark";
   });
 
   const [searchQuery, setSearchQuery] = useState("");
@@ -144,6 +158,9 @@ export function App() {
     privacy_on_unattended: false,
     lan_discovery_enabled: true,
     default_full_drive_access: false,
+    ui_template: "floating-island",
+    theme: "dark",
+    language: "fa",
     schema_version: 2,
     preferred_ciphers: ["ChaCha20Poly1305", "Aes256Gcm"],
   });
@@ -176,17 +193,41 @@ export function App() {
   });
 
   const prevSessionStateRef = useRef<SessionState["state"]>("idle");
+  const hydratedSettingsRef = useRef(false);
   const [connecting, setConnecting] = useState(false);
   const [connectTarget, setConnectTarget] = useState<string | null>(null);
   const [modalBusy, setModalBusy] = useState(false);
   const [inSessionView, setInSessionView] = useState(true);
-  const [incomingModal, setIncomingModal] = useState<IncomingSessionPayload | null>(null);
+  const [incomingModal, setIncomingModal] = useState<IncomingSessionPayload | null>(() => {
+    if (!isTauriRuntime() && queryPreview === "incoming") {
+      return {
+        session_id_hex: "00112233445566778899aabbccddeeff",
+        peer_device_id: "601 349 537",
+        peer_fp_hex: "9a4f82c1d0e5b41a7f23180c9e44221100aabbccddeeff112233445566778899",
+        safety_number: "98504 27932 90135 54559 41208 66319",
+        transport_kind: "LanDirect",
+        requested: {
+          view_screen: true,
+          mouse_keyboard: true,
+          audio: true,
+          clipboard: true,
+          file_transfer: true,
+          privacy_screen: false,
+          tcp_tunnel: false,
+          view_only: false,
+          full_drive_access: false,
+        },
+      };
+    }
+    return null;
+  });
   const [tofuModal, setTofuModal] = useState<TofuKeyChangedPayload | null>(null);
   const [safetyModal, setSafetyModal] = useState<SafetyNumber | null>(null);
   const [qrModal, setQrModal] = useState<{ name: string; qr: InviteQr } | null>(null);
 
   if (typeof document !== "undefined") {
     document.documentElement.setAttribute("data-theme", theme);
+    document.documentElement.setAttribute("data-template", template);
     if (initialParams) {
       if (initialParams.get("reducedTransparency") === "1") {
         document.documentElement.setAttribute("data-reduced-transparency", "true");
@@ -199,16 +240,61 @@ export function App() {
 
   useEffect(() => {
     document.documentElement.setAttribute("data-theme", theme);
-    try {
-      window.localStorage.setItem(STORAGE_THEME_KEY, theme);
-    } catch {
-      // Ignore storage errors
+    if (!queryTheme) {
+      try {
+        window.localStorage.setItem(STORAGE_THEME_KEY, theme);
+      } catch {
+        // Ignore storage errors
+      }
     }
-  }, [theme]);
+  }, [theme, queryTheme]);
+
+  useEffect(() => {
+    document.documentElement.setAttribute("data-template", template);
+    if (!queryTemplate) {
+      try {
+        window.localStorage.setItem(STORAGE_TEMPLATE_KEY, template);
+      } catch {
+        // Ignore storage errors
+      }
+    }
+  }, [template, queryTemplate]);
+
+  const persistAppearancePatch = useCallback(
+    (patch: Partial<Pick<AppSettings, "ui_template" | "theme" | "language">>) => {
+      setSettings((prev) => {
+        const next: AppSettings = { ...prev, ...patch };
+        if (isTauriRuntime() && hydratedSettingsRef.current) {
+          void desktopApi.updateSettings(next).catch(() => {});
+        }
+        return next;
+      });
+    },
+    []
+  );
+
+  // Persist language selection changes made from TopToolbar or SettingsView
+  useEffect(() => {
+    if (!isTauriRuntime() || !hydratedSettingsRef.current) return;
+    if (queryLang === "fa" || queryLang === "en") return;
+    persistAppearancePatch({ language: lang });
+  }, [lang, queryLang, persistAppearancePatch]);
 
   const toggleTheme = useCallback(() => {
-    setTheme((prev) => (prev === "light" ? "dark" : "light"));
-  }, []);
+    setTheme((prev) => {
+      const next = prev === "light" ? "dark" : "light";
+      persistAppearancePatch({ theme: next });
+      return next;
+    });
+  }, [persistAppearancePatch]);
+
+  const handleSelectTemplate = useCallback(
+    (next: UiTemplate) => {
+      setTemplate(next);
+      persistAppearancePatch({ ui_template: next });
+    },
+    [persistAppearancePatch]
+  );
 
   const refreshAll = useCallback(async () => {
     try {
@@ -227,14 +313,58 @@ export function App() {
       setLanPeers(lan);
       setAddressBook(ab);
       setSettings(st);
+      if (isTauriRuntime()) {
+        hydratedSettingsRef.current = true;
+        if (!queryTemplate && (st.ui_template === "floating-island" || st.ui_template === "porcelain-studio")) {
+          setTemplate(st.ui_template);
+        }
+        if (!queryTheme && (st.theme === "dark" || st.theme === "light")) {
+          setTheme(st.theme);
+        }
+        if (!queryLang && (st.language === "fa" || st.language === "en")) {
+          setLang(st.language);
+        }
+      } else if (queryPreview === "session") {
+        setSession({
+          state: "active",
+          session_id_hex: "00112233445566778899aabbccddeeff",
+          is_controller: true,
+          peer_device_id: "923 047 150",
+          peer_fp_hex: "9a4f82c1d0e5b41a",
+          safety_number: "98504 27932 90135 54559 41208 66319",
+          transport_kind: "LanDirect",
+          cipher_suite: "ChaCha20Poly1305",
+          monitors: [{ id: 1, name: "Display 1", width: 1920, height: 1080, x: 0, y: 0, is_primary: true }],
+          selected_monitor_id: 1,
+          permissions: {
+            view_screen: true,
+            mouse_keyboard: true,
+            audio: true,
+            clipboard: true,
+            file_transfer: true,
+            privacy_screen: false,
+            tcp_tunnel: false,
+            view_only: false,
+            full_drive_access: false,
+          },
+          view_only: false,
+          privacy_mode: false,
+          audio_enabled: true,
+          session_rtt_ms: 2,
+          detail: null,
+        });
+        setInSessionView(true);
+      }
       setServiceStatus(svc);
       setFirewallStatus(fw);
-      prevSessionStateRef.current = sess.state;
-      setSession(sess);
+      if (isTauriRuntime() || queryPreview !== "session") {
+        prevSessionStateRef.current = sess.state;
+        setSession(sess);
+      }
     } catch (err) {
       setBannerError(err instanceof Error ? err.message : String(err));
     }
-  }, []);
+  }, [queryTemplate, queryTheme, queryLang, queryPreview, setLang]);
 
   useEffect(() => {
     void refreshAll();
@@ -403,11 +533,19 @@ export function App() {
     <>
       <div className="kc-shell">
         <TopToolbar
+          template={template}
+          activeTab={activeTab}
+          viewMode={viewMode}
+          lanPeerCount={lanPeers.length}
+          serverCount={servers.length}
           session={session}
           activeServer={activeServer}
           connecting={connecting}
           theme={theme}
           addressInputRef={addressInputRef}
+          onSelectTab={setActiveTab}
+          onSelectOverviewFilter={setOverviewFilter}
+          onToggleViewMode={setViewMode}
           onToggleTheme={toggleTheme}
           onQuickConnect={(target, pw) => void handleConnect(target, pw)}
           onReturnToSession={() => setInSessionView(true)}
@@ -464,20 +602,11 @@ export function App() {
           </div>
         )}
 
-        <Sidebar
-          activeTab={activeTab}
-          viewMode={viewMode}
-          onSelectTab={setActiveTab}
-          onSelectOverviewFilter={setOverviewFilter}
-          onToggleViewMode={setViewMode}
-          lanPeerCount={lanPeers.length}
-          serverCount={servers.length}
-        />
-
         <main className="kc-scroll">
           <div className="kc-container">
             {activeTab === "desk" && (
               <DeskView
+                template={template}
                 deskInfo={deskInfo}
                 activeServer={activeServer}
                 lanPeers={lanPeers}
@@ -486,7 +615,7 @@ export function App() {
                 connecting={connecting}
                 copiedId={heroCopied}
                 onCopyId={() => void handleCopyDeskId()}
-                onConnect={(target) => void handleConnect(target)}
+                onConnect={(target, pw) => void handleConnect(target, pw)}
                 onToggleFavorite={async (entry) => {
                   await desktopApi.upsertContact({
                     device_id: entry.device_id,
@@ -586,10 +715,18 @@ export function App() {
                 settings={settings}
                 serviceStatus={serviceStatus}
                 firewallStatus={firewallStatus}
+                template={template}
                 theme={theme}
+                onSelectTemplate={handleSelectTemplate}
                 onToggleTheme={toggleTheme}
                 onSaveSettings={async (next) => {
-                  setSettings(await desktopApi.updateSettings(next));
+                  const merged: AppSettings = {
+                    ...next,
+                    ui_template: next.ui_template ?? template,
+                    theme,
+                    language: lang,
+                  };
+                  setSettings(await desktopApi.updateSettings(merged));
                   setDeskInfo(await desktopApi.getLocalDeskInfo());
                 }}
                 onStartService={async () => {

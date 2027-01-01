@@ -28,6 +28,9 @@ pub const MAX_MLDSA65_SIG_BYTES: usize = 4096;
 /// Maximum reflexive ICE/STUN candidate strings per message.
 pub const MAX_REFLEXIVE_CANDIDATES: usize = 32;
 
+/// Capability flag advertising support for signed Ed25519 connection takeover (`TakeoverChallenge`/`TakeoverResponse`).
+pub const CAP_AUTH_TAKEOVER: u32 = 1 << 7;
+
 /// Layer-1 signaling messages exchanged between `kconnect-core` and `kconnect-server`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ServerSignalingMsg {
@@ -79,6 +82,15 @@ pub enum ServerSignalingMsg {
     },
     PeerOffline {
         target_device_id: DeviceId,
+    },
+    TakeoverChallenge {
+        nonce: [u8; 32],
+        server_time_unix_ms: u64,
+    },
+    TakeoverResponse {
+        nonce: [u8; 32],
+        #[serde(with = "serde_u8_64")]
+        sig_ed25519: [u8; 64],
     },
 }
 
@@ -175,6 +187,19 @@ impl ServerSignalingMsg {
                 w.write_u8(9);
                 w.write_u32(target_device_id.raw());
             }
+            Self::TakeoverChallenge {
+                nonce,
+                server_time_unix_ms,
+            } => {
+                w.write_u8(10);
+                w.write_fixed(nonce);
+                w.write_u64(*server_time_unix_ms);
+            }
+            Self::TakeoverResponse { nonce, sig_ed25519 } => {
+                w.write_u8(11);
+                w.write_fixed(nonce);
+                w.write_fixed(sig_ed25519);
+            }
         }
         Ok(w.into_vec())
     }
@@ -267,6 +292,19 @@ impl ServerSignalingMsg {
                 let target_device_id = DeviceId::new(r.read_u32()?)?;
                 Self::PeerOffline { target_device_id }
             }
+            10 => {
+                let nonce = r.read_array::<32>()?;
+                let server_time_unix_ms = r.read_u64()?;
+                Self::TakeoverChallenge {
+                    nonce,
+                    server_time_unix_ms,
+                }
+            }
+            11 => {
+                let nonce = r.read_array::<32>()?;
+                let sig_ed25519 = r.read_array::<64>()?;
+                Self::TakeoverResponse { nonce, sig_ed25519 }
+            }
             _ => return Err(ProtoError::MalformedPayload("unknown signaling tag")),
         };
         r.finish()?;
@@ -306,6 +344,21 @@ pub fn register_signing_payload(
     out.extend_from_slice(server_spk);
     out.extend_from_slice(&device_id.raw().to_be_bytes());
     out.extend_from_slice(&timestamp_ms.to_be_bytes());
+    out
+}
+
+/// Canonical signing payload for `TakeoverResponse` proof-of-possession.
+#[must_use]
+pub fn takeover_signing_payload(
+    server_spk: &[u8; 32],
+    device_id: DeviceId,
+    nonce: &[u8; 32],
+) -> Vec<u8> {
+    let mut out = Vec::with_capacity(20 + 32 + 4 + 32);
+    out.extend_from_slice(b"kconnect-takeover-v1");
+    out.extend_from_slice(server_spk);
+    out.extend_from_slice(&device_id.raw().to_be_bytes());
+    out.extend_from_slice(nonce);
     out
 }
 

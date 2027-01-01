@@ -222,6 +222,34 @@ export interface Dictionary {
   appearanceSectionTitle: string;
   languageLabel: string;
   themeLabel: string;
+  templateLabel: string;
+  templateFloatingIsland: string;
+  templateFloatingIslandDesc: string;
+  templatePorcelainStudio: string;
+  templatePorcelainStudioDesc: string;
+  thisDeskEyebrow: string;
+  yourDeskEyebrow: string;
+  remoteDeskEyebrow: string;
+  pasteBtn: string;
+  connectToDeskCta: string;
+  enterAddressShort: string;
+  endToEndPqcReady: string;
+  unattendedOffChip: string;
+  unattendedOnChip: string;
+  recentAndNearby: string;
+  quickConnectTitle: string;
+  inviteLinkBtn: string;
+  pqcVerifiedChip: string;
+  securityCodeShort: string;
+  privacyScreenShort: string;
+  moreToolsBtn: string;
+  endSessionBtn: string;
+  keyboardCapturedToast: string;
+  directLanTag: string;
+  offByDefaultSub: string;
+  advancedPermissionsLabel: string;
+  acceptAndConnectBtn: string;
+  securityCodeStripLabel: string;
 
   // Feature placeholder
   featureSubtitle: string;
@@ -491,6 +519,34 @@ const FA: Dictionary = {
   appearanceSectionTitle: "زبان و ظاهر",
   languageLabel: "زبان برنامه",
   themeLabel: "پوسته رنگی",
+  templateLabel: "قالب رابط کاربری",
+  templateFloatingIsland: "جزیره شناور",
+  templateFloatingIslandDesc: "جزیره شیشه‌ای دوقسمتی با نوار ابزار شناور در پایین",
+  templatePorcelainStudio: "استودیو پرسلن",
+  templatePorcelainStudioDesc: "طراحی روشن و متمرکز با نوار اتصال کپسولی و کارت‌های سریع",
+  thisDeskEyebrow: "این میز کار",
+  yourDeskEyebrow: "میز کار شما",
+  remoteDeskEyebrow: "میز کار مقصد",
+  pasteBtn: "چسباندن",
+  connectToDeskCta: "اتصال به میز کار",
+  enterAddressShort: "شناسه ۹ رقمی یا آدرس IP را وارد کنید…",
+  endToEndPqcReady: "رمزنگاری ترکیبی پسا-کوانتومی · آماده",
+  unattendedOffChip: "دسترسی بدون حضور خاموش",
+  unattendedOnChip: "دسترسی بدون حضور فعال",
+  recentAndNearby: "اخیر و دستگاه‌های نزدیک",
+  quickConnectTitle: "اتصال سریع",
+  inviteLinkBtn: "لینک دعوت",
+  pqcVerifiedChip: "تایید پسا-کوانتومی",
+  securityCodeShort: "کد امنیتی",
+  privacyScreenShort: "پرده حریم خصوصی",
+  moreToolsBtn: "بیشتر",
+  endSessionBtn: "پایان",
+  keyboardCapturedToast: "صفحه‌کلید در کنترل است · برای آزادسازی Ctrl+Alt+Shift+Esc را بزنید",
+  directLanTag: "شبکه محلی مستقیم",
+  offByDefaultSub: "به‌صورت پیش‌فرض خاموش",
+  advancedPermissionsLabel: "دسترسی‌های پیشرفته",
+  acceptAndConnectBtn: "پذیرش و اتصال",
+  securityCodeStripLabel: "کد امنیتی",
   mediaSectionTitle: "میز کار و کیفیت تصویر",
   deskNameField: "نام نمایشی این دستگاه",
   fpsField: "نرخ فریم هدف (در ثانیه)",
@@ -544,7 +600,7 @@ const FA: Dictionary = {
   fullControl: "کنترل کامل",
   audio: "صدا",
   privacyOn: "پرده حریم خصوصی روشن",
-  privacy: "پرده حریم خصوصی",
+  privacy: "حریم خصوصی",
   permissionsBtn: "مجوزها",
   permissionsTitle: "مدیریت مجوزهای نشست",
   hostPermissionsHint: "تغییرات به‌صورت آنی برای کنترل‌کننده اعمال می‌شود.",
@@ -559,15 +615,15 @@ const FA: Dictionary = {
   permUpdateFailed: "اعمال تغییر مجوز انجام نشد",
   grabPausedNotice: "کلیدها آزاد شد (Ctrl+Alt+Shift+Esc)",
   grabResumeHint: "برای کنترل مجدد کلیک کنید",
-  rttUnitMs: "میلی‌ثانیه",
-  fpsUnit: "فریم/ثانیه",
+  rttUnitMs: "م‌ث",
+  fpsUnit: "فریم",
   screenPausedByHost: "مشاهده صفحه توسط میزبان محدود شده است",
   filesBtn: "فایل‌ها",
   chatBtn: "گفتگو",
   boardBtn: "تخته سفید",
   tunnelsBtn: "تونل‌ها",
   recordBtn: "ضبط",
-  stopRecBtn: "توقف ضبط",
+  stopRecBtn: "توقف",
   safetyNumBtn: "کد امنیت",
   dashboardBtn: "خانه",
   disconnectBtn: "قطع اتصال",
@@ -794,6 +850,34 @@ const EN: Dictionary = {
   appearanceSectionTitle: "Language & Appearance",
   languageLabel: "Interface Language",
   themeLabel: "Color Theme",
+  templateLabel: "UI Template",
+  templateFloatingIsland: "Floating Island",
+  templateFloatingIslandDesc: "Split Liquid Glass hero island with floating bottom quick dock",
+  templatePorcelainStudio: "Porcelain Studio",
+  templatePorcelainStudioDesc: "Centered clean studio canvas with pill connect bar and quick cards",
+  thisDeskEyebrow: "THIS DESK",
+  yourDeskEyebrow: "YOUR DESK",
+  remoteDeskEyebrow: "REMOTE DESK",
+  pasteBtn: "Paste",
+  connectToDeskCta: "Connect to Desk",
+  enterAddressShort: "Enter 9-digit address or IP...",
+  endToEndPqcReady: "End-to-End Hybrid PQC · Ready",
+  unattendedOffChip: "Unattended Off",
+  unattendedOnChip: "Unattended Ready",
+  recentAndNearby: "Recent & Nearby",
+  quickConnectTitle: "Quick Connect",
+  inviteLinkBtn: "Invite Link",
+  pqcVerifiedChip: "PQC Verified",
+  securityCodeShort: "Security Code",
+  privacyScreenShort: "Privacy Screen",
+  moreToolsBtn: "More",
+  endSessionBtn: "End",
+  keyboardCapturedToast: "Keyboard captured · Press Ctrl+Alt+Shift+Esc to release",
+  directLanTag: "Direct LAN",
+  offByDefaultSub: "Off by default",
+  advancedPermissionsLabel: "Advanced Permissions",
+  acceptAndConnectBtn: "Accept & Connect",
+  securityCodeStripLabel: "Security Code",
   mediaSectionTitle: "Desk & Media Quality",
   deskNameField: "Desk Display Name",
   fpsField: "Target Frame Rate (FPS)",

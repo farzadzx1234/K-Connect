@@ -1,17 +1,16 @@
 import {
-  Check,
+  CheckCircle2,
   ChevronDown,
   ChevronUp,
   Clipboard,
+  Eye,
   FolderSync,
   HardDrive,
   Lock,
-  Monitor,
   MousePointerClick,
   Network,
   ShieldCheck,
   Volume2,
-  X,
 } from "lucide-react";
 import { useState } from "react";
 import { useI18n } from "../../lib/i18n";
@@ -26,11 +25,11 @@ interface IncomingSessionModalProps {
   onDecline: () => void;
 }
 
-function localizeTransport(kind: string, isFa: boolean): string {
-  if (!isFa) return kind;
-  if (kind.toLowerCase().includes("lan")) return "شبکه محلی";
-  if (kind.toLowerCase().includes("quic") || kind.toLowerCase().includes("p2p")) return "اتصال مستقیم";
-  return "رله امن";
+function localizeTransport(kind: string, isFa: boolean, directLanTag: string): string {
+  const lower = kind.toLowerCase();
+  if (lower.includes("lan")) return directLanTag;
+  if (lower.includes("quic") || lower.includes("p2p")) return isFa ? "اتصال مستقیم" : "Direct P2P";
+  return isFa ? "رله امن" : "Private Relay";
 }
 
 export function IncomingSessionModal({
@@ -40,28 +39,42 @@ export function IncomingSessionModal({
   onAccept,
   onDecline,
 }: IncomingSessionModalProps) {
-  const { lang } = useI18n();
+  const { t, lang } = useI18n();
   const isFa = lang === "fa";
+
   const [perms, setPerms] = useState<PermissionProfile>(() => ({
     ...incoming.requested,
     full_drive_access: defaultFullDriveAccess,
     file_transfer: defaultFullDriveAccess ? true : incoming.requested.file_transfer,
   }));
-  const [showSecurityCode, setShowSecurityCode] = useState(false);
+  const [advancedOpen, setAdvancedOpen] = useState(false);
 
-  const items: Array<{
-    key: keyof Omit<PermissionProfile, "view_only">;
+  const primaryItems: Array<{
+    key: keyof Omit<PermissionProfile, "view_only" | "privacy_screen" | "tcp_tunnel">;
     label: string;
-    icon: typeof Monitor;
+    subtitle?: string;
+    icon: typeof Eye;
   }> = [
-    { key: "view_screen", label: isFa ? "مشاهده صفحه" : "View screen", icon: Monitor },
-    { key: "mouse_keyboard", label: isFa ? "ماوس و کیبورد" : "Input control", icon: MousePointerClick },
-    { key: "audio", label: isFa ? "صدای سیستم" : "Audio", icon: Volume2 },
-    { key: "clipboard", label: isFa ? "کلیپ‌بورد" : "Clipboard", icon: Clipboard },
-    { key: "file_transfer", label: isFa ? "انتقال فایل" : "File transfer", icon: FolderSync },
-    { key: "full_drive_access", label: isFa ? "دسترسی کامل درایوها" : "Full drive access", icon: HardDrive },
-    { key: "privacy_screen", label: isFa ? "پرده حریم خصوصی" : "Privacy mode", icon: Lock },
-    { key: "tcp_tunnel", label: isFa ? "تونل شبکه" : "TCP tunnel", icon: Network },
+    { key: "view_screen", label: isFa ? "مشاهده صفحه نمایش" : "Screen View", icon: Eye },
+    { key: "mouse_keyboard", label: isFa ? "ماوس و کیبورد" : "Mouse & Keyboard", icon: MousePointerClick },
+    { key: "audio", label: isFa ? "صدای سیستم" : "System Audio", icon: Volume2 },
+    { key: "clipboard", label: isFa ? "همگام‌سازی کلیپ‌بورد" : "Clipboard Sync", icon: Clipboard },
+    { key: "file_transfer", label: isFa ? "فایل‌های اشتراکی" : "Shared Files", icon: FolderSync },
+    {
+      key: "full_drive_access",
+      label: isFa ? "دسترسی کامل درایوها" : "Full Drive Access",
+      subtitle: t.offByDefaultSub,
+      icon: HardDrive,
+    },
+  ];
+
+  const advancedItems: Array<{
+    key: "privacy_screen" | "tcp_tunnel";
+    label: string;
+    icon: typeof Lock;
+  }> = [
+    { key: "privacy_screen", label: t.permPrivacyLabel, icon: Lock },
+    { key: "tcp_tunnel", label: t.permTcpTunnelLabel, icon: Network },
   ];
 
   const toggle = (key: keyof Omit<PermissionProfile, "view_only">) => {
@@ -82,173 +95,182 @@ export function IncomingSessionModal({
 
   return (
     <div className="modal-scrim" role="dialog" aria-modal="true" aria-labelledby="inc-title">
-      <div
-        className="modal-sheet"
-        style={{
-          maxWidth: 420,
-          padding: 0,
-          overflow: "hidden",
-          display: "flex",
-          flexDirection: "column",
-          borderTop: "3px solid var(--brand)",
-        }}
-      >
-        {/* Crisp Compact Header */}
+      <div className="modal-sheet kc-incoming-sheet">
+        {/* Header: Real BrandMark + Title + Peer ID · Transport + PQC Verified */}
         <div
           style={{
-            padding: "16px 20px 14px",
             display: "flex",
             alignItems: "center",
             justifyContent: "space-between",
             gap: 12,
-            borderBottom: "1px solid var(--separator)",
           }}
         >
-          <div style={{ display: "flex", alignItems: "center", gap: 11 }}>
-            <BrandMark size={34} />
-            <div>
-              <h2 id="inc-title" className="title-2" style={{ fontSize: 15 }}>
-                {isFa ? "درخواست اتصال ورودی" : "Incoming Session"}
+          <div style={{ display: "flex", alignItems: "center", gap: 12, minWidth: 0 }}>
+            <BrandMark size={38} />
+            <div style={{ minWidth: 0 }}>
+              <h2 id="inc-title" className="title-2" style={{ fontSize: 16 }}>
+                {isFa ? "درخواست اتصال ورودی" : "Incoming Connection"}
               </h2>
-              <div style={{ display: "flex", alignItems: "center", gap: 6, marginTop: 2 }}>
-                <span className="mono" style={{ fontWeight: 700, fontSize: 17, color: "var(--accent-text)", letterSpacing: "0.04em" }}>
+              <div
+                className="secondary-text"
+                style={{ display: "flex", alignItems: "center", gap: 6, marginTop: 2, fontSize: 12 }}
+              >
+                <span className="ltr-num" style={{ fontWeight: 600, color: "var(--label)" }}>
                   {incoming.peer_device_id}
                 </span>
+                <span>·</span>
+                <span>{localizeTransport(incoming.transport_kind, isFa, t.directLanTag)}</span>
               </div>
             </div>
           </div>
 
-          <span className="status-pill status-blue">
+          <span className="status-pill status-green">
             <ShieldCheck size={13} aria-hidden="true" />
-            <span>{localizeTransport(incoming.transport_kind, isFa)}</span>
+            <span>{t.pqcVerifiedChip}</span>
           </span>
         </div>
 
-        {/* Compact Icon Permission Chips — Zero Scrollbar! */}
-        <div style={{ padding: "14px 20px", display: "flex", flexDirection: "column", gap: 12 }}>
-          <div style={{ fontSize: 12, fontWeight: 600, color: "var(--label-2)" }}>
-            {isFa ? "مجوزهای دسترسی در این نشست:" : "Permissions for this session:"}
-          </div>
-
-          <div
+        {/* Grouped Security Code Strip */}
+        <div className="kc-sas-strip" title={incoming.peer_fp_hex}>
+          <span className="secondary-text" style={{ fontSize: 11.5, fontWeight: 600, whiteSpace: "nowrap" }}>
+            {t.securityCodeStripLabel}
+          </span>
+          <span
+            className="mono ltr-num"
             style={{
-              display: "grid",
-              gridTemplateColumns: "repeat(2, minmax(0, 1fr))",
-              gap: 8,
+              fontSize: 12,
+              fontWeight: 700,
+              letterSpacing: "0.02em",
+              wordSpacing: "3px",
+              color: "var(--label)",
             }}
           >
-            {items.map((item) => {
+            {incoming.safety_number}
+          </span>
+          <CheckCircle2 size={16} style={{ color: "var(--status-green-fg)", flexShrink: 0 }} aria-hidden="true" />
+        </div>
+
+        {/* 6 Primary Permission Toggle Rows */}
+        <div className="kc-incoming-list" role="group" aria-label={t.choosePermissions}>
+          {primaryItems.map((item) => {
+            const Icon = item.icon;
+            const on = perms[item.key];
+            return (
+              <div key={item.key} className="kc-incoming-row">
+                <div style={{ display: "flex", alignItems: "center", gap: 10, minWidth: 0 }}>
+                  <Icon
+                    size={16}
+                    style={{ color: on ? "var(--accent-text)" : "var(--label-2)", flexShrink: 0 }}
+                    aria-hidden="true"
+                  />
+                  <div style={{ minWidth: 0 }}>
+                    <div style={{ fontSize: 13, fontWeight: 600, color: "var(--label)" }}>
+                      {item.label}
+                    </div>
+                    {item.subtitle && (
+                      <div className="secondary-text" style={{ fontSize: 11 }}>
+                        {item.subtitle}
+                      </div>
+                    )}
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  role="switch"
+                  aria-checked={on}
+                  aria-label={item.label}
+                  className="switch"
+                  onClick={() => toggle(item.key)}
+                >
+                  <span className="switch-thumb" />
+                </button>
+              </div>
+            );
+          })}
+        </div>
+
+        {/* Collapsed-by-default Advanced Permissions Disclosure Row */}
+        <div className="kc-incoming-list">
+          <button
+            type="button"
+            aria-expanded={advancedOpen}
+            onClick={() => setAdvancedOpen((v) => !v)}
+            style={{
+              width: "100%",
+              padding: "9px 14px",
+              border: "none",
+              background: "transparent",
+              color: "var(--label-2)",
+              fontFamily: "inherit",
+              fontSize: 12,
+              fontWeight: 600,
+              display: "flex",
+              alignItems: "center",
+              justifyContent: "space-between",
+              cursor: "pointer",
+            }}
+          >
+            <span>{t.advancedPermissionsLabel}</span>
+            {advancedOpen ? <ChevronUp size={15} /> : <ChevronDown size={15} />}
+          </button>
+
+          {advancedOpen &&
+            advancedItems.map((item) => {
               const Icon = item.icon;
               const on = perms[item.key];
               return (
-                <button
-                  key={item.key}
-                  type="button"
-                  aria-pressed={on}
-                  onClick={() => toggle(item.key)}
-                  style={{
-                    display: "flex",
-                    alignItems: "center",
-                    gap: 8,
-                    height: 36,
-                    paddingInline: 10,
-                    borderRadius: "var(--radius-sm)",
-                    border: `1px solid ${on ? "var(--border-accent)" : "var(--separator)"}`,
-                    background: on ? "var(--brand-soft)" : "var(--surface-input)",
-                    color: on ? "var(--label)" : "var(--label-2)",
-                    fontFamily: "inherit",
-                    fontSize: 12,
-                    fontWeight: on ? 600 : 500,
-                    cursor: "pointer",
-                    textAlign: "start",
-                    transition: "all 0.14s ease",
-                  }}
-                >
-                  <Icon
-                    size={14}
-                    style={{ color: on ? "var(--accent-text)" : "var(--label-3)", flexShrink: 0 }}
-                    aria-hidden="true"
-                  />
-                  <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
-                    {item.label}
-                  </span>
-                </button>
+                <div key={item.key} className="kc-incoming-row">
+                  <div style={{ display: "flex", alignItems: "center", gap: 10, minWidth: 0 }}>
+                    <Icon
+                      size={16}
+                      style={{ color: on ? "var(--accent-text)" : "var(--label-2)", flexShrink: 0 }}
+                      aria-hidden="true"
+                    />
+                    <span style={{ fontSize: 13, fontWeight: 600, color: "var(--label)" }}>
+                      {item.label}
+                    </span>
+                  </div>
+                  <button
+                    type="button"
+                    role="switch"
+                    aria-checked={on}
+                    aria-label={item.label}
+                    className="switch"
+                    onClick={() => toggle(item.key)}
+                  >
+                    <span className="switch-thumb" />
+                  </button>
+                </div>
               );
             })}
-          </div>
-
-          {/* Collapsible Security Code */}
-          <div
-            style={{
-              borderRadius: "var(--radius-sm)",
-              border: "1px solid var(--separator)",
-              background: "var(--surface-input)",
-              overflow: "hidden",
-            }}
-          >
-            <button
-              type="button"
-              onClick={() => setShowSecurityCode((v) => !v)}
-              style={{
-                width: "100%",
-                padding: "7px 12px",
-                border: "none",
-                background: "transparent",
-                color: "var(--label-2)",
-                fontFamily: "inherit",
-                fontSize: 11.5,
-                fontWeight: 600,
-                display: "flex",
-                alignItems: "center",
-                justifyContent: "space-between",
-                cursor: "pointer",
-              }}
-            >
-              <span>{isFa ? "کد امنیتی تایید هویت" : "Verify Safety Number"}</span>
-              {showSecurityCode ? <ChevronUp size={14} /> : <ChevronDown size={14} />}
-            </button>
-            {showSecurityCode && (
-              <div style={{ padding: "0 12px 10px", textAlign: "center" }}>
-                <div className="mono" style={{ fontSize: 13, fontWeight: 700, letterSpacing: "0.06em", color: "var(--label)" }}>
-                  {incoming.safety_number}
-                </div>
-                <div className="mono secondary-text" style={{ fontSize: 10.5, marginTop: 4 }}>
-                  {incoming.peer_fp_hex.slice(0, 12)}…{incoming.peer_fp_hex.slice(-8)}
-                </div>
-              </div>
-            )}
-          </div>
         </div>
 
-        {/* Crisp Footer Actions */}
+        {/* Footer Actions */}
         <div
           style={{
-            padding: "12px 20px 16px",
-            borderTop: "1px solid var(--separator)",
             display: "grid",
             gridTemplateColumns: "1fr 1.35fr",
             gap: 10,
+            paddingTop: 2,
           }}
         >
           <button
             type="button"
             className="btn btn-secondary"
-            style={{ minHeight: 38, color: "var(--status-red-fg)" }}
+            style={{ minHeight: 40, borderRadius: "var(--radius-pill)" }}
             disabled={busy}
             onClick={onDecline}
           >
-            <X size={15} />
-            <span>{isFa ? "رد کردن" : "Decline"}</span>
+            {t.declineBtn}
           </button>
           <button
             type="button"
             className="btn btn-primary"
-            style={{ minHeight: 38 }}
+            style={{ minHeight: 40, borderRadius: "var(--radius-pill)" }}
             disabled={busy}
             onClick={() => onAccept(perms)}
           >
-            <Check size={15} />
-            <span>{isFa ? "پذیرفتن اتصال" : "Accept"}</span>
+            {t.acceptAndConnectBtn}
           </button>
         </div>
       </div>

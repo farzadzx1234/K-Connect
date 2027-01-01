@@ -14,8 +14,10 @@ mod imp {
     };
     use windows::Win32::System::Com::CoTaskMemFree;
 
-    /// Cap software OpenH264 encode width at crisp 1080p (`1920px`) for sharp text & fast encode.
-    const MAX_SW_ENCODE_WIDTH: usize = 1920;
+    /// Default maximum software encode width (`2560px` QHD) for crisp desktop text;
+    /// hardware GPU MFTs can encode up to 4K (`3840px`) on unconstrained LAN/P2P links.
+    const DEFAULT_MAX_ENCODE_WIDTH: u32 = 2560;
+    const HW_NATIVE_MAX_ENCODE_WIDTH: u32 = 3840;
 
     /// Check whether a Windows Media Foundation hardware H.264 encoder MFT is available
     /// on this GPU (optional acceleration probe; software OpenH264 remains universal fallback).
@@ -172,6 +174,7 @@ mod imp {
         hw_available: bool,
         current_kbps: u32,
         current_fps: u8,
+        max_encode_width: u32,
     }
 
     impl OpenH264Codec {
@@ -185,12 +188,13 @@ mod imp {
             let api = OpenH264API::from_source();
             let clamped_kbps = target_bitrate_kbps.clamp(400, 30_000);
             let clamped_fps = target_fps.clamp(10, 60);
-            // Multi-slice (48 KB) unlocks OpenH264's multi-threaded encoder (~4.3x faster than single-slice),
-            // while smooth QP(10, 24) >= 8 Mbps / (14, 28) < 8 Mbps keeps desktop text crisp at 60 FPS.
+            // Multi-slice (48 KB) unlocks OpenH264's multi-threaded encoder (~4.3x faster than single-slice);
+            // CameraVideoRealTime + Complexity::Low avoids OpenH264's 63ms/frame single-threaded VAA screen-scroll pass
+            // while QP(8, 22) >= 8 Mbps / (12, 26) < 8 Mbps keeps desktop text crisp at 60+ FPS under BT.601 limited-range.
             let qp_range = if clamped_kbps >= 8_000 {
-                QpRange::new(10, 24)
+                QpRange::new(8, 22)
             } else {
-                QpRange::new(14, 28)
+                QpRange::new(12, 26)
             };
             let enc_cfg = EncoderConfig::new()
                 .bitrate(BitRate::from_bps(clamped_kbps.saturating_mul(1000)))
@@ -205,7 +209,7 @@ mod imp {
                 .background_detection(false)
                 .intra_frame_period(IntraFramePeriod::from_num_frames(120))
                 .max_slice_len(48_000)
-                .vui(VuiConfig::bt709().full_range(true))
+                .vui(VuiConfig::bt601())
                 .num_threads(Self::encoder_threads());
             let encoder = Encoder::with_api_config(api, enc_cfg)
                 .map_err(|e| CoreError::Provider(format!("OpenH264 encoder init failed: {e}")))?;
@@ -226,6 +230,7 @@ mod imp {
                 hw_available: probe_media_foundation_hw_h264(),
                 current_kbps,
                 current_fps,
+                max_encode_width: DEFAULT_MAX_ENCODE_WIDTH,
             })
         }
 
@@ -242,6 +247,16 @@ mod imp {
         #[must_use]
         pub const fn current_fps(&self) -> u8 {
             self.current_fps
+        }
+
+        #[must_use]
+        pub const fn max_encode_width(&self) -> u32 {
+            self.max_encode_width
+        }
+
+        /// Configure the maximum encode width (clamped to `640..=3840`, even-aligned).
+        pub fn set_max_encode_width(&mut self, max_width: u32) {
+            self.max_encode_width = max_width.clamp(640, HW_NATIVE_MAX_ENCODE_WIDTH) & !1;
         }
 
         /// Force the next encoded frame to be an IDR keyframe.
@@ -271,6 +286,69 @@ mod imp {
             self.current_kbps = actual_kbps;
             self.current_fps = actual_fps;
             Ok(())
+        }
+
+        /// Decode H.264 Annex-B NAL bytes into tightly packed planar I420 (`Y(w*h) || U(w*h/4) || V(w*h/4)`),
+        /// reusing caller-owned capacity in `out_buf` to minimize WebView2 IPC & heap overhead.
+        pub fn decode_i420_into(
+            &mut self,
+            nal_bytes: &[u8],
+            out_buf: &mut Vec<u8>,
+        ) -> Result<Option<(u32, u32)>, CoreError> {
+            let Some(yuv) = self
+                .decoder
+                .decode(nal_bytes)
+                .map_err(|e| CoreError::Provider(format!("OpenH264 decode failed: {e}")))?
+            else {
+                return Ok(None);
+            };
+            let (w, h) = yuv.dimensions();
+            let cw = w / 2;
+            let ch = h / 2;
+            let y_len = w * h;
+            let uv_len = cw * ch;
+            let required = y_len + uv_len * 2;
+            out_buf.resize(required, 0);
+
+            let (sy, su, sv) = yuv.strides();
+            let y_src = yuv.y();
+            let u_src = yuv.u();
+            let v_src = yuv.v();
+
+            let (y_dst, uv_dst) = out_buf.split_at_mut(y_len);
+            let (u_dst, v_dst) = uv_dst.split_at_mut(uv_len);
+
+            if sy == w && y_src.len() >= y_len {
+                y_dst.copy_from_slice(&y_src[..y_len]);
+            } else {
+                for row in 0..h {
+                    let src_off = row * sy;
+                    let dst_off = row * w;
+                    y_dst[dst_off..dst_off + w].copy_from_slice(&y_src[src_off..src_off + w]);
+                }
+            }
+
+            if su == cw && u_src.len() >= uv_len {
+                u_dst.copy_from_slice(&u_src[..uv_len]);
+            } else {
+                for row in 0..ch {
+                    let src_off = row * su;
+                    let dst_off = row * cw;
+                    u_dst[dst_off..dst_off + cw].copy_from_slice(&u_src[src_off..src_off + cw]);
+                }
+            }
+
+            if sv == cw && v_src.len() >= uv_len {
+                v_dst.copy_from_slice(&v_src[..uv_len]);
+            } else {
+                for row in 0..ch {
+                    let src_off = row * sv;
+                    let dst_off = row * cw;
+                    v_dst[dst_off..dst_off + cw].copy_from_slice(&v_src[src_off..src_off + cw]);
+                }
+            }
+
+            Ok(Some((w as u32, h as u32)))
         }
 
         /// Decode H.264 Annex-B NAL bytes into a caller-owned RGBA8 buffer (`out_buf`),
@@ -328,8 +406,9 @@ mod imp {
                 return Err(CoreError::Provider("BGRA buffer smaller than dimensions".into()));
             }
 
-            let (enc_w, enc_h) = if src_w > MAX_SW_ENCODE_WIDTH {
-                let target_w = MAX_SW_ENCODE_WIDTH & !1;
+            let max_sw_w = (self.max_encode_width as usize) & !1;
+            let (enc_w, enc_h) = if src_w > max_sw_w {
+                let target_w = max_sw_w;
                 let target_h = ((src_h * target_w) / src_w).max(2) & !1;
                 downscale_bgra_bilinear(
                     bgra,
@@ -456,6 +535,7 @@ mod imp {
         hw_consecutive_empty: u8,
         target_bitrate_kbps: u32,
         target_fps: u8,
+        max_encode_width: u32,
         scale_scratch: Vec<u8>,
         backend_label: String,
     }
@@ -472,6 +552,7 @@ mod imp {
                 hw_consecutive_empty: 0,
                 target_bitrate_kbps: target_bitrate_kbps.clamp(400, 30_000),
                 target_fps: target_fps.clamp(10, 60),
+                max_encode_width: DEFAULT_MAX_ENCODE_WIDTH,
                 scale_scratch: Vec::new(),
                 backend_label: "uninitialized".into(),
             }
@@ -480,6 +561,20 @@ mod imp {
         #[must_use]
         pub fn backend_name(&self) -> &str {
             &self.backend_label
+        }
+
+        #[must_use]
+        pub const fn max_encode_width(&self) -> u32 {
+            self.max_encode_width
+        }
+
+        /// Propagate adaptive maximum encode width (`640..=3840`, even-aligned) to both HW and SW encoders.
+        pub fn set_max_encode_width(&mut self, max_width: u32) {
+            let clamped = max_width.clamp(640, HW_NATIVE_MAX_ENCODE_WIDTH) & !1;
+            self.max_encode_width = clamped;
+            if let Some(sw) = self.sw.as_mut() {
+                sw.set_max_encode_width(clamped);
+            }
         }
 
         pub fn reconfigure_bitrate(&mut self, kbps: u32, fps: u8) -> Result<(), CoreError> {
@@ -496,12 +591,14 @@ mod imp {
 
         fn ensure_sw(&mut self) -> Result<&mut OpenH264Codec, CoreError> {
             if self.sw.is_none() {
-                let sw = OpenH264Codec::new(self.target_bitrate_kbps, self.target_fps)?;
+                let mut sw = OpenH264Codec::new(self.target_bitrate_kbps, self.target_fps)?;
+                sw.set_max_encode_width(self.max_encode_width);
                 self.sw = Some(sw);
                 self.backend_label = "OpenH264".into();
                 tracing::info!(
                     bitrate_kbps = self.target_bitrate_kbps,
                     fps = self.target_fps,
+                    max_encode_width = self.max_encode_width,
                     "Host video encoder active: OpenH264 (software fallback)"
                 );
             }
@@ -521,9 +618,15 @@ mod imp {
             if src_w < 16 || src_h < 16 {
                 return Err(CoreError::Provider("frame dimensions too small for H.264".into()));
             }
-            // Cap ultra-high 4K captures to crisp 1080p for fast relay/P2P latency
-            let (enc_w, enc_h, use_scaled) = if src_w > MAX_SW_ENCODE_WIDTH {
-                let tw = MAX_SW_ENCODE_WIDTH & !1;
+            // Hardware GPU MFTs support native 4K (3840px) when unconstrained (>= 2560),
+            // and scale down cleanly when congestion adaptation lowers max_encode_width.
+            let hw_cap_w = if self.max_encode_width >= DEFAULT_MAX_ENCODE_WIDTH {
+                HW_NATIVE_MAX_ENCODE_WIDTH as usize
+            } else {
+                (self.max_encode_width as usize) & !1
+            };
+            let (enc_w, enc_h, use_scaled) = if src_w > hw_cap_w {
+                let tw = hw_cap_w & !1;
                 let th = ((src_h * tw) / src_w).max(16) & !1;
                 (tw as u32, th as u32, true)
             } else {

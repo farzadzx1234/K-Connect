@@ -120,6 +120,9 @@ impl LanDirectLink {
 
 pub const BLIND_RELAY_PRIORITY_CAP: usize = 128;
 pub const BLIND_RELAY_VIDEO_CAP: usize = 2;
+const BLIND_RELAY_COALESCE_MAX_FRAMES: usize = 16;
+const BLIND_RELAY_COALESCE_MAX_BYTES: usize = 128 * 1024;
+const VIDEO_SEND_STALL_THRESHOLD_MS: u64 = 25;
 
 /// Blind relay link tunneling Layer-2 frames inside Layer-1 `RelayEnvelope` over PQ-TLS,
 /// separating priority lanes (`Control`, `Input`, `Audio`, etc.) from bounded `Video` frames
@@ -128,6 +131,9 @@ pub struct BlindRelayLink {
     session_id: [u8; 16],
     priority_tx: mpsc::Sender<Vec<u8>>,
     video_tx: mpsc::Sender<Vec<u8>>,
+    created_at: Instant,
+    video_writing: Arc<AtomicBool>,
+    video_write_started_ms: Arc<AtomicU64>,
     rx_in: Mutex<mpsc::Receiver<WireFrame>>,
 }
 
@@ -186,40 +192,74 @@ impl BlindRelayLink {
         let (priority_tx, mut priority_rx) = mpsc::channel::<Vec<u8>>(BLIND_RELAY_PRIORITY_CAP);
         let (video_tx, mut video_rx) = mpsc::channel::<Vec<u8>>(BLIND_RELAY_VIDEO_CAP);
         let (in_tx, in_rx) = mpsc::channel::<WireFrame>(256);
+        let created_at = Instant::now();
+        let video_writing = Arc::new(AtomicBool::new(false));
+        let video_write_started_ms = Arc::new(AtomicU64::new(0));
+        let writer_video_writing = Arc::clone(&video_writing);
+        let writer_video_started_ms = Arc::clone(&video_write_started_ms);
 
         tokio::spawn(async move {
             loop {
-                let first = tokio::select! {
+                let (first, has_video) = tokio::select! {
                     biased;
                     maybe_prio = priority_rx.recv() => match maybe_prio {
-                        Some(frame) => frame,
+                        Some(frame) => (frame, false),
                         None => break,
                     },
                     maybe_vid = video_rx.recv() => match maybe_vid {
-                        Some(frame) => frame,
+                        Some(frame) => (frame, true),
                         None => break,
                     },
                 };
+                if has_video {
+                    let now_ms = created_at
+                        .elapsed()
+                        .as_millis()
+                        .clamp(1, u64::MAX as u128) as u64;
+                    writer_video_started_ms.store(now_ms, Ordering::Release);
+                    writer_video_writing.store(true, Ordering::Release);
+                }
+                let mut coalesced_bytes = first.len();
                 if tls_tx.write_all(&first).await.is_err() {
+                    writer_video_writing.store(false, Ordering::Release);
+                    writer_video_started_ms.store(0, Ordering::Release);
                     break;
                 }
                 let mut coalesced = 0usize;
-                while coalesced < 32 {
+                let mut write_failed = false;
+                while coalesced < BLIND_RELAY_COALESCE_MAX_FRAMES
+                    && coalesced_bytes < BLIND_RELAY_COALESCE_MAX_BYTES
+                {
                     if let Ok(next_prio) = priority_rx.try_recv() {
+                        coalesced_bytes = coalesced_bytes.saturating_add(next_prio.len());
                         if tls_tx.write_all(&next_prio).await.is_err() {
-                            return;
+                            write_failed = true;
+                            break;
                         }
                         coalesced += 1;
                     } else if let Ok(next_vid) = video_rx.try_recv() {
+                        if !writer_video_writing.load(Ordering::Relaxed) {
+                            let now_ms = created_at
+                                .elapsed()
+                                .as_millis()
+                                .clamp(1, u64::MAX as u128) as u64;
+                            writer_video_started_ms.store(now_ms, Ordering::Release);
+                            writer_video_writing.store(true, Ordering::Release);
+                        }
+                        coalesced_bytes = coalesced_bytes.saturating_add(next_vid.len());
                         if tls_tx.write_all(&next_vid).await.is_err() {
-                            return;
+                            write_failed = true;
+                            break;
                         }
                         coalesced += 1;
                     } else {
                         break;
                     }
                 }
-                if tls_tx.flush().await.is_err() {
+                let flush_failed = write_failed || tls_tx.flush().await.is_err();
+                writer_video_writing.store(false, Ordering::Release);
+                writer_video_started_ms.store(0, Ordering::Release);
+                if flush_failed {
                     break;
                 }
             }
@@ -245,6 +285,9 @@ impl BlindRelayLink {
             session_id,
             priority_tx,
             video_tx,
+            created_at,
+            video_writing,
+            video_write_started_ms,
             rx_in: Mutex::new(in_rx),
         }
     }
@@ -292,7 +335,18 @@ impl BlindRelayLink {
 
     #[must_use]
     pub fn video_queue_pressure(&self) -> usize {
-        BLIND_RELAY_VIDEO_CAP.saturating_sub(self.video_tx.capacity())
+        let queued = BLIND_RELAY_VIDEO_CAP.saturating_sub(self.video_tx.capacity());
+        let writing = self.video_writing.load(Ordering::Acquire);
+        if writing {
+            let started_ms = self.video_write_started_ms.load(Ordering::Acquire);
+            let now_ms = self.created_at.elapsed().as_millis().min(u64::MAX as u128) as u64;
+            if started_ms > 0
+                && now_ms.saturating_sub(started_ms) > VIDEO_SEND_STALL_THRESHOLD_MS
+            {
+                return queued.max(2);
+            }
+        }
+        queued
     }
 }
 
@@ -311,17 +365,25 @@ pub struct QuicP2pLink {
     input_tx: Mutex<Option<quinn::SendStream>>,
     bulk_tx: Mutex<Option<quinn::SendStream>>,
     in_flight_video: AtomicUsize,
+    video_send_started_ms: AtomicU64,
+    stall_until_ms: AtomicU64,
     created_at: Instant,
     last_congestion_events: AtomicU64,
     congestion_until_ms: AtomicU64,
+    last_lost_packets: AtomicU64,
+    loss_until_ms: AtomicU64,
     in_rx: Mutex<mpsc::Receiver<WireFrame>>,
 }
 
-struct InFlightGuard<'a>(&'a AtomicUsize);
+struct InFlightGuard<'a> {
+    in_flight: &'a AtomicUsize,
+    started_ms: &'a AtomicU64,
+}
 
 impl Drop for InFlightGuard<'_> {
     fn drop(&mut self) {
-        self.0.fetch_sub(1, Ordering::Relaxed);
+        self.started_ms.store(0, Ordering::Release);
+        self.in_flight.fetch_sub(1, Ordering::Relaxed);
     }
 }
 
@@ -433,7 +495,7 @@ impl QuicP2pLink {
             }
         });
 
-        let initial_congestion = conn.stats().path.congestion_events;
+        let initial_path = conn.stats().path;
         Ok(Self {
             conn,
             reliable_tx,
@@ -444,9 +506,13 @@ impl QuicP2pLink {
             input_tx: Mutex::new(None),
             bulk_tx: Mutex::new(None),
             in_flight_video: AtomicUsize::new(0),
+            video_send_started_ms: AtomicU64::new(0),
+            stall_until_ms: AtomicU64::new(0),
             created_at: Instant::now(),
-            last_congestion_events: AtomicU64::new(initial_congestion),
+            last_congestion_events: AtomicU64::new(initial_path.congestion_events),
             congestion_until_ms: AtomicU64::new(0),
+            last_lost_packets: AtomicU64::new(initial_path.lost_packets),
+            loss_until_ms: AtomicU64::new(0),
             in_rx: Mutex::new(in_rx),
         })
     }
@@ -483,8 +549,28 @@ impl QuicP2pLink {
             match channel_hint {
                 Some(ChannelId::Video) => {
                     self.in_flight_video.fetch_add(1, Ordering::Relaxed);
-                    let _guard = InFlightGuard(&self.in_flight_video);
-                    return send_on_uni_lane(&self.conn, &self.video_tx, &encoded).await;
+                    let send_started = Instant::now();
+                    let started_ms = self
+                        .created_at
+                        .elapsed()
+                        .as_millis()
+                        .clamp(1, u64::MAX as u128) as u64;
+                    self.video_send_started_ms
+                        .store(started_ms, Ordering::Release);
+                    let _guard = InFlightGuard {
+                        in_flight: &self.in_flight_video,
+                        started_ms: &self.video_send_started_ms,
+                    };
+                    let res = send_on_uni_lane(&self.conn, &self.video_tx, &encoded).await;
+                    let elapsed_ms = send_started.elapsed().as_millis() as u64;
+                    if elapsed_ms > VIDEO_SEND_STALL_THRESHOLD_MS {
+                        let now_ms =
+                            self.created_at.elapsed().as_millis().min(u64::MAX as u128) as u64;
+                        let hold_ms = if elapsed_ms > 60 { 1_500 } else { 800 };
+                        self.stall_until_ms
+                            .fetch_max(now_ms.saturating_add(hold_ms), Ordering::AcqRel);
+                    }
+                    return res;
                 }
                 Some(ChannelId::Audio) => {
                     return send_on_uni_lane(&self.conn, &self.audio_tx, &encoded).await;
@@ -528,28 +614,61 @@ impl QuicP2pLink {
         let path = stats.path;
         let now_ms = self.created_at.elapsed().as_millis().min(u64::MAX as u128) as u64;
 
-        let mut prev = self.last_congestion_events.load(Ordering::Acquire);
-        while path.congestion_events > prev {
+        let mut prev_cong = self.last_congestion_events.load(Ordering::Acquire);
+        while path.congestion_events > prev_cong {
             match self.last_congestion_events.compare_exchange_weak(
-                prev,
+                prev_cong,
                 path.congestion_events,
                 Ordering::AcqRel,
                 Ordering::Acquire,
             ) {
                 Ok(_) => {
-                    let delta = path.congestion_events - prev;
+                    let delta = path.congestion_events - prev_cong;
                     let hold_ms = if delta >= 3 { 1_500 } else { 800 };
                     self.congestion_until_ms
                         .fetch_max(now_ms.saturating_add(hold_ms), Ordering::AcqRel);
                     break;
                 }
-                Err(cur) => prev = cur,
+                Err(cur) => prev_cong = cur,
+            }
+        }
+
+        let mut prev_lost = self.last_lost_packets.load(Ordering::Acquire);
+        while path.lost_packets > prev_lost {
+            match self.last_lost_packets.compare_exchange_weak(
+                prev_lost,
+                path.lost_packets,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => {
+                    let delta = path.lost_packets - prev_lost;
+                    let hold_ms = if delta >= 3 { 1_500 } else { 800 };
+                    self.loss_until_ms
+                        .fetch_max(now_ms.saturating_add(hold_ms), Ordering::AcqRel);
+                    break;
+                }
+                Err(cur) => prev_lost = cur,
             }
         }
 
         let recent_congestion = now_ms < self.congestion_until_ms.load(Ordering::Acquire);
+        let recent_loss = now_ms < self.loss_until_ms.load(Ordering::Acquire);
+        let started_ms = self.video_send_started_ms.load(Ordering::Acquire);
+        let active_stall = in_flight >= 1
+            && started_ms > 0
+            && now_ms.saturating_sub(started_ms) > VIDEO_SEND_STALL_THRESHOLD_MS;
+        let send_stalled =
+            active_stall || now_ms < self.stall_until_ms.load(Ordering::Acquire);
         let rtt_measured = stats.frame_rx.acks > 0 && path.sent_packets > 2;
-        compute_quic_pressure_with_rtt(in_flight, &path, recent_congestion, rtt_measured)
+        compute_quic_pressure_signals(
+            in_flight,
+            &path,
+            recent_congestion,
+            rtt_measured,
+            send_stalled,
+            recent_loss,
+        )
     }
 }
 
@@ -558,15 +677,37 @@ fn compute_quic_pressure(in_flight: usize, path: &quinn::PathStats, recent_conge
     compute_quic_pressure_with_rtt(in_flight, path, recent_congestion, path.sent_packets > 2)
 }
 
+#[cfg(test)]
 fn compute_quic_pressure_with_rtt(
     in_flight: usize,
     path: &quinn::PathStats,
     recent_congestion: bool,
     rtt_measured: bool,
 ) -> usize {
+    compute_quic_pressure_signals(
+        in_flight,
+        path,
+        recent_congestion,
+        rtt_measured,
+        false,
+        false,
+    )
+}
+
+fn compute_quic_pressure_signals(
+    in_flight: usize,
+    path: &quinn::PathStats,
+    recent_congestion: bool,
+    rtt_measured: bool,
+    send_stalled: bool,
+    recent_loss: bool,
+) -> usize {
     let mtu = u64::from(path.current_mtu.max(1200));
 
     if in_flight >= 2
+        || send_stalled
+        || (in_flight >= 1 && (recent_congestion || recent_loss))
+        || (recent_congestion && recent_loss)
         || (recent_congestion && rtt_measured && path.rtt > Duration::from_millis(180))
         || (rtt_measured && path.rtt > Duration::from_millis(450))
         || (path.congestion_events > 0 && path.cwnd < 8 * mtu)
@@ -576,6 +717,7 @@ fn compute_quic_pressure_with_rtt(
 
     if in_flight == 1
         || recent_congestion
+        || recent_loss
         || (rtt_measured && path.rtt > Duration::from_millis(200))
     {
         return 1;
@@ -907,6 +1049,25 @@ mod tests {
         path.rtt = Duration::from_millis(333);
         assert_eq!(compute_quic_pressure_with_rtt(0, &path, false, false), 0);
         assert_eq!(compute_quic_pressure_with_rtt(0, &path, false, true), 1);
+
+        // Single-sender stall (>25ms) or in_flight=1 + congestion/loss triggers >= 2
+        path.rtt = Duration::from_millis(15);
+        assert_eq!(
+            compute_quic_pressure_signals(0, &path, false, true, true, false),
+            2
+        );
+        assert_eq!(
+            compute_quic_pressure_signals(1, &path, true, true, false, false),
+            2
+        );
+        assert_eq!(
+            compute_quic_pressure_signals(1, &path, false, true, false, true),
+            2
+        );
+        assert_eq!(
+            compute_quic_pressure_signals(0, &path, false, true, false, true),
+            1
+        );
     }
 
     #[tokio::test]

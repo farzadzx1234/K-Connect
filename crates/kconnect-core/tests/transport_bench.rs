@@ -6,11 +6,16 @@ use kconnect_core::{
     BlindRelayLink, CoreError, LanDirectLink, QuicP2pLink, SessionEngine, SessionEvent,
     SessionState, SessionTransport, TransportKind, build_p2p_quic_endpoint,
     build_pq_tls_client_config, connect_with_priority, generate_ephemeral_p2p_cert,
-    is_channel_permitted, punch_udp_hole, read_wire_frame, server_name_for_host,
+    is_channel_permitted, punch_udp_hole, read_signaling_frame, read_wire_frame,
+    server_name_for_host, test_server_connection, write_signaling_frame,
 };
-use kconnect_crypto::{AuthRateLimiter, ClientHandshake, DeviceIdentity, SessionCipher};
+use kconnect_crypto::{
+    AuthRateLimiter, ClientHandshake, DeviceIdentity, SessionCipher, verify_register,
+    verify_takeover_ed25519,
+};
 use kconnect_proto::{
-    AudioFormat, ChannelId, CipherSuite, FrameKind, PermissionProfile, SessionMessage, VideoCodec,
+    AudioFormat, CAP_AUTH_TAKEOVER, ChannelId, CipherSuite, FrameKind, PermissionProfile,
+    ServerSignalingMsg, SessionMessage, VideoCodec,
 };
 use tokio::io::AsyncWriteExt;
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
@@ -729,4 +734,114 @@ async fn blind_relay_priority_preempts_saturated_video_with_zero_replay_rejected
     // Also verify video_queue_pressure starts at 0 when drained
     assert_eq!(host_transport.video_queue_pressure(), 0);
     assert_eq!(ctrl_transport.video_queue_pressure(), 0);
+}
+
+#[tokio::test]
+async fn test_server_connection_handles_takeover_challenge() {
+    let (certs, key, spk) = generate_ephemeral_p2p_cert().unwrap();
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    let server_cfg = Arc::new(
+        rustls::ServerConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(certs, key)
+            .unwrap(),
+    );
+    let acceptor = TlsAcceptor::from(server_cfg);
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    let srv_task = tokio::spawn(async move {
+        let (tcp, peer_addr) = listener.accept().await.unwrap();
+        let mut tls = acceptor.accept(tcp).await.unwrap();
+        let reg = read_signaling_frame(&mut tls).await.unwrap();
+        let ServerSignalingMsg::Register {
+            device_id,
+            ed25519_pk,
+            mldsa65_pk,
+            timestamp_ms,
+            reg_sig_ed25519,
+            reg_sig_mldsa65,
+            capability_flags,
+            ..
+        } = reg
+        else {
+            panic!("expected Register");
+        };
+        assert_ne!(capability_flags & CAP_AUTH_TAKEOVER, 0);
+        verify_register(
+            &spk,
+            device_id,
+            &ed25519_pk,
+            &mldsa65_pk,
+            timestamp_ms,
+            &reg_sig_ed25519,
+            &reg_sig_mldsa65,
+        )
+        .unwrap();
+
+        let nonce = [0x42u8; 32];
+        write_signaling_frame(
+            &mut tls,
+            &ServerSignalingMsg::TakeoverChallenge {
+                nonce,
+                server_time_unix_ms: 1_750_000_000_000,
+            },
+        )
+        .await
+        .unwrap();
+
+        let resp = read_signaling_frame(&mut tls).await.unwrap();
+        let ServerSignalingMsg::TakeoverResponse {
+            nonce: resp_nonce,
+            sig_ed25519,
+        } = resp
+        else {
+            panic!("expected TakeoverResponse");
+        };
+        assert_eq!(resp_nonce, nonce);
+        verify_takeover_ed25519(&spk, device_id, &ed25519_pk, &nonce, &sig_ed25519).unwrap();
+
+        write_signaling_frame(
+            &mut tls,
+            &ServerSignalingMsg::RegisterAck {
+                accepted: true,
+                reason: None,
+                server_time_unix_ms: 1_750_000_000_010,
+                observed_tcp_addr: peer_addr.to_string(),
+                udp_stun_port: 3478,
+            },
+        )
+        .await
+        .unwrap();
+
+        let ping = read_signaling_frame(&mut tls).await.unwrap();
+        let ServerSignalingMsg::Ping { timestamp_ms } = ping else {
+            panic!("expected Ping");
+        };
+        write_signaling_frame(
+            &mut tls,
+            &ServerSignalingMsg::Pong {
+                timestamp_ms,
+                server_time_unix_ms: 1_750_000_000_020,
+            },
+        )
+        .await
+        .unwrap();
+    });
+
+    let id = DeviceIdentity::generate().unwrap();
+    let res = test_server_connection(
+        "127.0.0.1",
+        addr.port(),
+        spk,
+        None,
+        &id,
+        Duration::from_secs(5),
+    )
+    .await
+    .expect("test_server_connection should handle TakeoverChallenge");
+    assert!(res.accepted);
+    srv_task.await.unwrap();
 }

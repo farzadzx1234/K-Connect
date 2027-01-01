@@ -4,7 +4,7 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use kconnect_proto::DeviceId;
-use tokio::sync::{RwLock, mpsc};
+use tokio::sync::{RwLock, mpsc, watch};
 
 use crate::config::AccessMode;
 
@@ -86,6 +86,7 @@ pub struct PeerHandle {
     pub capability_flags: u32,
     pub ctrl_tx: mpsc::Sender<Vec<u8>>,
     pub relay_tx: mpsc::UnboundedSender<QueuedRelayPacket>,
+    pub evict_tx: watch::Sender<bool>,
 }
 
 /// Pending `ConnectRequest` awaiting `ConnectAccept` / `ConnectReject` within TTL (`60s`).
@@ -189,6 +190,33 @@ impl ServerState {
         }
         peers.insert(peer.device_id, peer);
         true
+    }
+
+    /// Look up the `identity_fp` of a currently registered `DeviceId`, if online.
+    pub async fn existing_identity_fp(&self, device_id: DeviceId) -> Option<[u8; 32]> {
+        let peers = self.peers.read().await;
+        peers.get(&device_id).map(|p| p.identity_fp)
+    }
+
+    /// Atomically replace an active `PeerHandle` for the same `identity_fp` on authenticated takeover.
+    ///
+    /// Re-checks `existing.identity_fp == peer.identity_fp` under the write lock to prevent TOCTOU races,
+    /// and notifies the replaced connection via `evict_tx.send(true)`.
+    pub async fn replace_peer_on_takeover(
+        &self,
+        peer: PeerHandle,
+    ) -> Result<Option<PeerHandle>, PeerHandle> {
+        let mut peers = self.peers.write().await;
+        if let Some(existing) = peers.get(&peer.device_id)
+            && existing.identity_fp != peer.identity_fp
+        {
+            return Err(peer);
+        }
+        let replaced = peers.insert(peer.device_id, peer);
+        if let Some(ref old) = replaced {
+            let _ = old.evict_tx.send(true);
+        }
+        Ok(replaced)
     }
 
     /// Remove peer, any pending connects involving `conn_id`, and any active relays for `conn_id`.
@@ -351,7 +379,7 @@ impl ServerState {
         session_id: &[u8; 16],
         wire_frame_bytes: Vec<u8>,
     ) -> RelayForwardOutcome {
-        let outcome = {
+        let should_remove = {
             let relays = self.relays.read().await;
             let Some(session) = relays.get(session_id) else {
                 return RelayForwardOutcome::Unauthorized;
@@ -364,25 +392,34 @@ impl ServerState {
                 return RelayForwardOutcome::Unauthorized;
             };
 
-            let Some(reservation) = target.inbound_queue.try_reserve(wire_frame_bytes.len()) else {
-                return RelayForwardOutcome::QueueFullOrClosed;
-            };
-            let pkt = QueuedRelayPacket {
-                frame_bytes: wire_frame_bytes,
-                _reservation: reservation,
-            };
-            if target.relay_tx.send(pkt).is_err() {
-                RelayForwardOutcome::QueueFullOrClosed
+            if target.relay_tx.is_closed() {
+                true
+            } else if let Some(reservation) = target.inbound_queue.try_reserve(wire_frame_bytes.len()) {
+                let pkt = QueuedRelayPacket {
+                    frame_bytes: wire_frame_bytes,
+                    _reservation: reservation,
+                };
+                if target.relay_tx.send(pkt).is_err() {
+                    true
+                } else {
+                    return RelayForwardOutcome::Forwarded;
+                }
             } else {
-                RelayForwardOutcome::Forwarded
+                // Transient 16 MiB cap overflow while target is open: drop frame without
+                // destroying the active RelaySession.
+                return RelayForwardOutcome::QueueFullOrClosed;
             }
         };
 
-        if outcome == RelayForwardOutcome::QueueFullOrClosed {
+        if should_remove {
             let mut relays = self.relays.write().await;
-            relays.remove(session_id);
+            if let Some(session) = relays.get(session_id)
+                && (session.a.relay_tx.is_closed() || session.b.relay_tx.is_closed())
+            {
+                relays.remove(session_id);
+            }
         }
-        outcome
+        RelayForwardOutcome::QueueFullOrClosed
     }
 
     /// Sweep expired pending connect requests.

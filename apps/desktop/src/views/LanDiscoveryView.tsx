@@ -1,4 +1,4 @@
-import { ArrowLeft, ArrowRight, Radar, RefreshCw, ShieldAlert, ShieldCheck } from "lucide-react";
+import { ArrowLeft, ArrowRight, Monitor, Radar, RefreshCw, ShieldAlert, ShieldCheck } from "lucide-react";
 import { useState } from "react";
 import { useI18n } from "../lib/i18n";
 import type { FirewallStatus, LanPeer } from "../lib/types";
@@ -127,11 +127,7 @@ export function LanDiscoveryView({
                 tabIndex={0}
               >
                 <div className="ad-tile-mini-bar">
-                  <span className="ad-tile-mini-dots" aria-hidden="true">
-                    <span />
-                    <span />
-                    <span />
-                  </span>
+                  <Monitor size={14} style={{ opacity: 0.85 }} aria-hidden="true" />
                   <span className="status-pill status-green" style={{ minHeight: 18, fontSize: 10, padding: "0 6px" }}>
                     <ShieldCheck size={10} />
                     <span>{t.pqcVerified}</span>

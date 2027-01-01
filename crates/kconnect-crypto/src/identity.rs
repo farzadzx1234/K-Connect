@@ -12,7 +12,9 @@ use ml_dsa::{
 use rand_core::{TryRng as _, UnwrapErr};
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
-use kconnect_proto::{DeviceId, LanDiscoveryBeacon, register_signing_payload};
+use kconnect_proto::{
+    DeviceId, LanDiscoveryBeacon, register_signing_payload, takeover_signing_payload,
+};
 
 use crate::error::CryptoError;
 
@@ -209,6 +211,13 @@ impl DeviceIdentity {
         self.sign_dual(&payload)
     }
 
+    /// Sign a `ServerSignalingMsg::TakeoverResponse` proof-of-possession bound to `server_spk`, `device_id`, and `nonce`.
+    #[must_use]
+    pub fn sign_takeover(&self, server_spk: &[u8; 32], nonce: &[u8; 32]) -> [u8; 64] {
+        let payload = takeover_signing_payload(server_spk, self.device_id, nonce);
+        self.ed25519_sk.sign(&payload).to_bytes()
+    }
+
     /// Sign a `LanDiscoveryBeacon` in place with both `Ed25519` and `ML-DSA-65`.
     pub fn sign_lan_beacon(&self, beacon: &mut LanDiscoveryBeacon) -> Result<(), CryptoError> {
         beacon.device_id = self.device_id;
@@ -243,6 +252,23 @@ pub fn verify_register(
     let payload = register_signing_payload(server_spk, device_id, timestamp_ms);
     pub_id.verify_dual(&payload, reg_sig_ed25519, reg_sig_mldsa65)?;
     Ok(fp)
+}
+
+/// Verify a `TakeoverResponse` Ed25519 signature against `server_spk`, `device_id`, `ed25519_pk`, and `nonce`.
+pub fn verify_takeover_ed25519(
+    server_spk: &[u8; 32],
+    device_id: DeviceId,
+    ed25519_pk: &[u8; 32],
+    nonce: &[u8; 32],
+    sig_ed25519: &[u8; 64],
+) -> Result<(), CryptoError> {
+    let ed_vk = EdVerifyingKey::from_bytes(ed25519_pk)
+        .map_err(|_| CryptoError::InvalidPublicKey)?;
+    let ed_sig = EdSignature::from_bytes(sig_ed25519);
+    let payload = takeover_signing_payload(server_spk, device_id, nonce);
+    ed_vk
+        .verify(&payload, &ed_sig)
+        .map_err(|_| CryptoError::SignatureVerificationFailed)
 }
 
 /// Verify a signed `LanDiscoveryBeacon`. Returns verified `identity_fp`.

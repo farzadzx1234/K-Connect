@@ -396,6 +396,33 @@ impl AddressBookStore {
 /// Current schema version for `AppSettings` (`settings.json`).
 pub const SETTINGS_SCHEMA_VERSION: u32 = 2;
 
+/// Selectable desktop UI layout template.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum UiTemplate {
+    #[default]
+    FloatingIsland,
+    PorcelainStudio,
+}
+
+/// Selectable UI color theme.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum UiTheme {
+    #[default]
+    Dark,
+    Light,
+}
+
+/// Selectable UI language & text direction.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum UiLanguage {
+    #[default]
+    Fa,
+    En,
+}
+
 /// Application preferences persisted via JSON.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AppSettings {
@@ -413,6 +440,12 @@ pub struct AppSettings {
     #[serde(default)]
     pub default_full_drive_access: bool,
     pub preferred_ciphers: Vec<CipherSuite>,
+    #[serde(default)]
+    pub ui_template: UiTemplate,
+    #[serde(default)]
+    pub theme: UiTheme,
+    #[serde(default)]
+    pub language: UiLanguage,
 }
 
 impl Default for AppSettings {
@@ -430,6 +463,9 @@ impl Default for AppSettings {
             lan_discovery_enabled: true,
             default_full_drive_access: false,
             preferred_ciphers: vec![CipherSuite::ChaCha20Poly1305, CipherSuite::Aes256Gcm],
+            ui_template: UiTemplate::default(),
+            theme: UiTheme::default(),
+            language: UiLanguage::default(),
         }
     }
 }
@@ -523,6 +559,9 @@ mod tests {
         assert_eq!(store.get().target_fps, 60);
         assert_eq!(store.get().max_bitrate_kbps, 16_000);
         assert!(!store.get().default_full_drive_access);
+        assert_eq!(store.get().ui_template, UiTemplate::FloatingIsland);
+        assert_eq!(store.get().theme, UiTheme::Dark);
+        assert_eq!(store.get().language, UiLanguage::Fa);
         assert_eq!(store.get().display_name, "Desk-Test");
 
         // Persisted to disk with schema_version = 2
@@ -538,6 +577,9 @@ mod tests {
         custom.target_fps = 30;
         custom.max_bitrate_kbps = 4_500;
         custom.default_full_drive_access = true;
+        custom.ui_template = UiTemplate::PorcelainStudio;
+        custom.theme = UiTheme::Light;
+        custom.language = UiLanguage::En;
         store_mut.update(custom).unwrap();
 
         let reloaded = SettingsStore::load(&settings_path).unwrap();
@@ -545,6 +587,15 @@ mod tests {
         assert_eq!(reloaded.get().target_fps, 30);
         assert_eq!(reloaded.get().max_bitrate_kbps, 4_500);
         assert!(reloaded.get().default_full_drive_access);
+        assert_eq!(reloaded.get().ui_template, UiTemplate::PorcelainStudio);
+        assert_eq!(reloaded.get().theme, UiTheme::Light);
+        assert_eq!(reloaded.get().language, UiLanguage::En);
+
+        let serialized = serde_json::to_string(reloaded.get()).unwrap();
+        assert!(serialized.contains("\"floating-island\"") || serialized.contains("\"porcelain-studio\""));
+        assert!(serialized.contains("\"porcelain-studio\""));
+        assert!(serialized.contains("\"light\""));
+        assert!(serialized.contains("\"en\""));
 
         let _ = fs::remove_dir_all(&base);
     }

@@ -1,5 +1,7 @@
 <div align="center">
 
+<img src="docs/screenshots/hero-banner.jpg" alt="K-Connect Liquid Glass Hero Banner" width="100%" />
+
 # K-Connect
 
 **A free, open-source remote desktop app (like AnyDesk) — powered by your own server.**
@@ -34,27 +36,41 @@ The big difference is **privacy and ownership**:
 
 ### What You Can Do With It
 
-- **Smooth remote screen & control** (up to 60 FPS) with mouse, keyboard, and system audio.
+- **Smooth remote screen & control** (up to 60 FPS, adaptive up to native 1440p/4K on LAN) with mouse, keyboard, and system audio.
+- **Two selectable UI templates:** Choose between **Floating Island** and **Porcelain Studio** in Settings, featuring 2-layer Liquid Glass session chrome and native Windows controls.
+- **Instant reconnect on VPN or Wi-Fi switch:** Authenticated device takeover automatically replaces stale connections in under a second without "Device ID already active" lockouts.
 - **Send and receive files** (resume interrupted transfers; full drive access is OFF by default and only enabled by the host).
 - **Copy & paste clipboard**, **text chat**, **on-screen drawing (whiteboard)**, and **record sessions to MP4**.
 - **Privacy screen** (blank the host monitor during unattended access) and **Wake-on-LAN**.
-- **Bilingual UI:** English and pure Persian (RTL) with Light & Dark themes.
+- **Bilingual & offline typography:** English (`Gsans` LTR) and Persian (`Vazirmatn` RTL) bundled offline with Light & Dark themes.
 
 ---
 
 ## Screenshots
 
-| Home — English (Dark) | Home — Persian RTL (Dark) |
+| Template 1: Floating Island — EN (Dark) | Template 1: Floating Island — FA RTL (Dark) |
 | :---: | :---: |
-| ![K-Connect Home English Dark](docs/screenshots/home-en-dark.png) | ![K-Connect Home Persian Dark](docs/screenshots/home-fa-dark.png) |
+| ![Floating Island English Dark](docs/screenshots/floating-island-en-dark.png) | ![Floating Island Persian Dark](docs/screenshots/floating-island-fa-dark.png) |
 
-| Home — Persian RTL (Light) | Settings & Auto-Firewall |
+| Template 1: Floating Island — EN (Light) | Template 1: Floating Island — FA RTL (Light) |
 | :---: | :---: |
-| ![K-Connect Home Persian Light](docs/screenshots/home-fa-light.png) | ![K-Connect Settings](docs/screenshots/settings-fa-dark.png) |
+| ![Floating Island English Light](docs/screenshots/floating-island-en-light.png) | ![Floating Island Persian Light](docs/screenshots/floating-island-fa-light.png) |
 
-| File Transfer (Dual-Pane) | LAN Discovery |
+| Template 2: Porcelain Studio — EN (Light) | Template 2: Porcelain Studio — FA RTL (Light) |
 | :---: | :---: |
-| ![K-Connect File Transfer](docs/screenshots/files-fa-dark.png) | ![K-Connect LAN Discovery](docs/screenshots/lan-fa-dark.png) |
+| ![Porcelain Studio English Light](docs/screenshots/porcelain-studio-en-light.png) | ![Porcelain Studio Persian Light](docs/screenshots/porcelain-studio-fa-light.png) |
+
+| Template 2: Porcelain Studio — EN (Dark) | Liquid Glass Incoming Connection Modal |
+| :---: | :---: |
+| ![Porcelain Studio English Dark](docs/screenshots/porcelain-studio-en-dark.png) | ![Incoming Connection Modal](docs/screenshots/incoming-modal-en-dark.png) |
+
+| Active Session Floating Pill Toolbar | Settings & Template Switcher (FA Dark) |
+| :---: | :---: |
+| ![Active Session Toolbar](docs/screenshots/session-toolbar-en-dark.png) | ![Settings and Template Switcher](docs/screenshots/settings-fa-dark.png) |
+
+| LAN Discovery & Auto-Firewall | File Transfer (Dual-Pane) |
+| :---: | :---: |
+| ![K-Connect LAN Discovery](docs/screenshots/lan-fa-dark.png) | ![K-Connect File Transfer](docs/screenshots/files-fa-dark.png) |
 
 ---
 
@@ -174,8 +190,10 @@ cargo test -p kconnect-proto --test adversarial_wire
 2. **WAN Direct P2P QUIC** (`quinn` with BBR congestion control, 8 MiB / 16 MiB windows, UDP STUN-lite hole punching).
 3. **Blind Relay Fallback (`7443/tcp`)** over PQ-TLS.
 
-- **Capture:** DXGI Desktop Duplication with high-resolution waitable timer (`CREATE_WAITABLE_TIMER_HIGH_RESOLUTION`) + 3-buffer recycle pool + automatic **GDI `BitBlt`** fallback for dual-GPU Optimus laptops.
-- **Video:** Windows Media Foundation GPU H.264 (`AMD AMF` / `NVIDIA NVENC` / `Intel QuickSync`) probing all hardware adapters, parallel 2-row BGRA→NV12 conversion, LowDelayVBR up to 24 Mbps, transparent fallback to multi-slice **OpenH264**.
+- **Capture:** DXGI Desktop Duplication with a latest-frame swap slot (`<= 1` frame capture-to-encode depth), `HighResTimer` waitable timing (`CREATE_WAITABLE_TIMER_HIGH_RESOLUTION`), 3-buffer recycle pool, cached-DC/bitmap **GDI `BitBlt`** fallback for dual-GPU Optimus laptops, and instant static-desktop IDR re-encode on `RequestKeyframe`.
+- **Video Pipeline & Color Fidelity:** Windows Media Foundation async GPU H.264 (`AMD AMF` / `NVIDIA NVENC` / `Intel QuickSync`) paced with `HighResTimer` (no 15.6 ms sleep quantization) + **OpenH264** (`ScreenContentRealTime`, `QpRange` tuned for crisp UI text), unified **ITU-R BT.601 limited-range** YUV signaling end-to-end, WebCodecs `VideoDecoder` (`prefer-hardware` → `no-preference` → `prefer-software`) with zero-copy WebGL2 `"KCYV"` fallback, AIMD bitrate/FPS/width adaptation (up to `2560` / `3840` on fast LAN/P2P, stepping down smoothly on constrained relay), single-sender QUIC queue pressure detection, and bounded `<= 16`-packet relay flushing.
+- **Instant Authenticated VPN/Network Reconnect:** `CAP_AUTH_TAKEOVER` (`0x80`) Ed25519 challenge-response (`kconnect-takeover-v1`) eviction of stale connections for the same device identity, server TCP keepalives (`15s` idle / `5s` interval) + `45s` idle timeout, client `8s` Ping / `4s` Pong watchdog, `4s`/`5s` connect/TLS timeouts, and a `1.5s` IPv4 interface-change watcher.
+- **Desktop UI & Accessibility:** Two persisted templates (**Floating Island** & **Porcelain Studio**), 2-layer Liquid Glass session chrome (Incoming Request Sheet + single-row Active Session Floating Pill Toolbar + `Ctrl+Alt+Shift+Esc` capture toast), native Windows window chrome, `prefers-reduced-transparency` / `prefers-reduced-motion` fallbacks, and offline-bundled `Gsans` + `Vazirmatn` `.woff2` fonts.
 - **Audio:** Pure-Rust low-delay **Opus** (`rusty-opus`, `48 kHz` stereo, `64 kbps`) with backward-compatible PCM fallback.
 - **Input Isolation:** Controller `WH_KEYBOARD_LL` hook on a dedicated `GetMessageW`/`WM_QUIT` pump thread with `Ctrl+Alt+Shift+Esc` safe escape chord.
 - **File Transfer & Tunnels:** Channel 5 chunked transfers with per-chunk and full-file `BLAKE3` verification, `.part` resume, symlink/reparse rejection, reserved device name blocking, protected Windows system-path write blocking, and Channel 8 TCP tunneling with SSRF protection.

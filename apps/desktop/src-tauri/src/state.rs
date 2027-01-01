@@ -1,8 +1,8 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, Ordering};
-use std::sync::{Arc, Mutex as StdMutex};
+use std::sync::{Arc, Condvar, Mutex as StdMutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
@@ -25,14 +25,14 @@ use kconnect_crypto::{DpapiKeyStore, DpapiScope};
 #[cfg(not(windows))]
 use kconnect_crypto::MemoryKeyStore;
 use kconnect_proto::{
-    CipherSuite, DeviceId, FrameKind, MonitorInfo, MouseBtn, PermissionProfile, ServerMode,
-    ServerSignalingMsg, SessionMessage, WireFrame,
+    CAP_AUTH_TAKEOVER, CipherSuite, DeviceId, FrameKind, MonitorInfo, MouseBtn, PermissionProfile,
+    ServerMode, ServerSignalingMsg, SessionMessage, WireFrame,
 };
 use rand_core::{TryRng as _, UnwrapErr};
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, Manager, UserAttentionType, ipc};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
-use tokio::sync::{Mutex, mpsc, oneshot, watch};
+use tokio::sync::{Mutex, Notify, mpsc, oneshot, watch};
 use tokio_rustls::TlsConnector;
 use tokio_rustls::client::TlsStream;
 use tracing::{info, warn};
@@ -281,6 +281,7 @@ pub struct DesktopAppState {
     pub pending_tofu: Arc<Mutex<Option<PendingTofuSession>>>,
     pub video_channel: Arc<StdMutex<Option<ipc::Channel<ipc::InvokeResponseBody>>>>,
     pub video_prefer_h264: Arc<AtomicBool>,
+    pub video_prefer_yuv: Arc<AtomicBool>,
     pub signaling: Arc<Mutex<Option<SignalingHandle>>>,
     pub signaling_task: Arc<Mutex<Option<tokio::task::JoinHandle<()>>>>,
     pub signaling_op_lock: Arc<Mutex<()>>,
@@ -361,6 +362,7 @@ impl DesktopAppState {
             pending_tofu: Arc::new(Mutex::new(None)),
             video_channel: Arc::new(StdMutex::new(None)),
             video_prefer_h264: Arc::new(AtomicBool::new(false)),
+            video_prefer_yuv: Arc::new(AtomicBool::new(false)),
             signaling: Arc::new(Mutex::new(None)),
             signaling_task: Arc::new(Mutex::new(None)),
             signaling_op_lock: Arc::new(Mutex::new(())),
@@ -605,6 +607,13 @@ impl DesktopAppState {
         self: &Arc<Self>,
         app: AppHandle,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + '_>> {
+        self.restart_signaling_daemon_opt(Some(app))
+    }
+
+    pub(crate) fn restart_signaling_daemon_opt(
+        self: &Arc<Self>,
+        app: Option<AppHandle>,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + '_>> {
         Box::pin(async move {
         let _op_guard = self.signaling_op_lock.lock().await;
         self.stop_signaling_daemon().await;
@@ -643,6 +652,36 @@ impl DesktopAppState {
         let state = Arc::clone(self);
         let handle = tokio::spawn(async move {
             let mut rx_shutdown = shutdown_rx;
+            let network_changed_notify = Arc::new(Notify::new());
+
+            // Poll local IPv4 interface candidates every 1.5s to detect VPN toggles / Wi-Fi switches
+            let net_notify_watcher = Arc::clone(&network_changed_notify);
+            let mut net_shutdown_rx = rx_shutdown.clone();
+            tokio::spawn(async move {
+                let mut prev_ips = local_ipv4_snapshot();
+                let mut poll = tokio::time::interval(Duration::from_millis(1500));
+                poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                loop {
+                    tokio::select! {
+                        _ = net_shutdown_rx.changed() => {
+                            if *net_shutdown_rx.borrow() {
+                                break;
+                            }
+                        }
+                        _ = poll.tick() => {
+                            let cur_ips = local_ipv4_snapshot();
+                            if cur_ips != prev_ips {
+                                prev_ips = cur_ips;
+                                net_notify_watcher.notify_one();
+                            }
+                        }
+                    }
+                }
+            });
+
+            const BACKOFF_STEPS_MS: [u64; 5] = [250, 500, 1000, 2000, 5000];
+            let mut backoff_idx: usize = 0;
+
             loop {
                 is_registered_shared.store(false, Ordering::Release);
                 udp_stun_port_shared.store(0, Ordering::Release);
@@ -658,53 +697,35 @@ impl DesktopAppState {
                 let Ok(server_name) = server_name_for_host(&profile.host) else {
                     break;
                 };
-                let connector = TlsConnector::from(tls_cfg);
-                let addr_str = format!("{}:{}", profile.host, profile.port);
-                let tcp_res = match addr_str.parse::<SocketAddr>() {
-                    Ok(sa) => TcpStream::connect(sa).await,
-                    Err(_) => TcpStream::connect(&addr_str).await,
-                };
-                let Ok(tcp) = tcp_res else {
-                    tokio::select! {
-                        _ = rx_shutdown.changed() => break,
-                        _ = tokio::time::sleep(Duration::from_secs(5)) => continue,
-                    }
-                };
-                let _ = tcp.set_nodelay(true);
-                let Ok(mut tls) = connector.connect(server_name, tcp).await else {
-                    tokio::select! {
-                        _ = rx_shutdown.changed() => break,
-                        _ = tokio::time::sleep(Duration::from_secs(5)) => continue,
-                    }
-                };
 
-                let ts_ms = now_unix_ms();
-                let (sig_ed, sig_ml) = state.identity.sign_register(&spk, ts_ms);
-                let pub_id = state.identity.public_identity();
-                let reg = ServerSignalingMsg::Register {
-                    protocol_version: 1,
-                    access_token: token.clone().unwrap_or_default(),
-                    device_id: state.identity.device_id(),
-                    ed25519_pk: pub_id.ed25519_pk,
-                    mldsa65_pk: pub_id.mldsa65_pk.clone(),
-                    timestamp_ms: ts_ms,
-                    reg_sig_ed25519: sig_ed,
-                    reg_sig_mldsa65: sig_ml,
-                    capability_flags: 0x0F,
-                };
-                if write_signaling_frame(&mut tls, &reg).await.is_err() {
-                    tokio::time::sleep(Duration::from_secs(3)).await;
-                    continue;
-                }
-                let Ok(ServerSignalingMsg::RegisterAck {
-                    accepted: true,
-                    udp_stun_port,
-                    ..
-                }) = read_signaling_frame(&mut tls).await
-                else {
-                    tokio::select! {
-                        _ = rx_shutdown.changed() => break,
-                        _ = tokio::time::sleep(Duration::from_secs(8)) => continue,
+                let reg_res = connect_and_register_signaling(
+                    &profile.host,
+                    profile.port,
+                    spk,
+                    tls_cfg,
+                    server_name,
+                    token.as_deref().unwrap_or(""),
+                    &state.identity,
+                )
+                .await;
+
+                let (mut tls, udp_stun_port) = match reg_res {
+                    Ok(pair) => {
+                        backoff_idx = 0;
+                        pair
+                    }
+                    Err(err) => {
+                        warn!(server = %profile.host, err = %err, "Signaling connect/register failed; backing off");
+                        let delay = Duration::from_millis(BACKOFF_STEPS_MS[backoff_idx]);
+                        backoff_idx = (backoff_idx + 1).min(BACKOFF_STEPS_MS.len() - 1);
+                        tokio::select! {
+                            _ = rx_shutdown.changed() => break,
+                            _ = network_changed_notify.notified() => {
+                                backoff_idx = 0;
+                                continue;
+                            }
+                            _ = tokio::time::sleep(delay) => continue,
+                        }
                     }
                 };
 
@@ -712,7 +733,12 @@ impl DesktopAppState {
                 is_registered_shared.store(true, Ordering::Release);
                 info!(server = %profile.host, "Signaling daemon registered over PQ-TLS");
 
-                let mut keepalive = tokio::time::interval(Duration::from_secs(30));
+                let mut keepalive = tokio::time::interval(Duration::from_secs(8));
+                keepalive.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                keepalive.reset();
+                let mut pong_watchdog = tokio::time::interval(Duration::from_millis(500));
+                pong_watchdog.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                let mut awaiting_pong_since: Option<Instant> = None;
                 let mut pending_ping_reply: Option<(Instant, oneshot::Sender<Result<u32, String>>)> = None;
                 let mut relay_takeover = false;
 
@@ -724,11 +750,26 @@ impl DesktopAppState {
                                 return;
                             }
                         }
+                        _ = network_changed_notify.notified() => {
+                            info!(server = %profile.host, "Network interface changed; dropping stale signaling TLS for immediate takeover reconnect");
+                            backoff_idx = 0;
+                            break;
+                        }
+                        _ = pong_watchdog.tick() => {
+                            if awaiting_pong_since.is_some_and(|t| t.elapsed() >= Duration::from_secs(4)) {
+                                warn!(server = %profile.host, "Signaling Pong timeout (4s); tearing down stale TLS transport");
+                                backoff_idx = 0;
+                                break;
+                            }
+                        }
                         maybe_ping = ping_rx.recv() => {
                             if let Some(reply_tx) = maybe_ping {
                                 let t0 = Instant::now();
                                 if write_signaling_frame(&mut tls, &ServerSignalingMsg::Ping { timestamp_ms: now_unix_ms() }).await.is_ok() {
                                     pending_ping_reply = Some((t0, reply_tx));
+                                    if awaiting_pong_since.is_none() {
+                                        awaiting_pong_since = Some(t0);
+                                    }
                                 } else {
                                     let _ = reply_tx.send(Err("Ping write failed".into()));
                                     break;
@@ -783,6 +824,7 @@ impl DesktopAppState {
                                                         ).await;
                                                     }
                                                     ServerSignalingMsg::Pong { .. } => {
+                                                        awaiting_pong_since = None;
                                                         if let Some((t0, tx)) = pending_ping_reply.take() {
                                                             let rtt = t0.elapsed().as_millis().min(u32::MAX as u128) as u32;
                                                             let _ = tx.send(Ok(rtt));
@@ -830,8 +872,16 @@ impl DesktopAppState {
                             }
                         }
                         _ = keepalive.tick() => {
+                            if awaiting_pong_since.is_some_and(|t| t.elapsed() >= Duration::from_secs(4)) {
+                                warn!(server = %profile.host, "Signaling Pong overdue on keepalive tick; dropping stale TLS");
+                                backoff_idx = 0;
+                                break;
+                            }
                             if write_signaling_frame(&mut tls, &ServerSignalingMsg::Ping { timestamp_ms: now_unix_ms() }).await.is_err() {
                                 break;
+                            }
+                            if awaiting_pong_since.is_none() {
+                                awaiting_pong_since = Some(Instant::now());
                             }
                         }
                         msg_res = read_signaling_frame(&mut tls) => {
@@ -840,6 +890,7 @@ impl DesktopAppState {
                             };
                             match msg {
                                 ServerSignalingMsg::Pong { .. } => {
+                                    awaiting_pong_since = None;
                                     if let Some((t0, tx)) = pending_ping_reply.take() {
                                         let rtt = t0.elapsed().as_millis().min(u32::MAX as u128) as u32;
                                         let _ = tx.send(Ok(rtt));
@@ -960,11 +1011,12 @@ impl DesktopAppState {
                                                                 break ResponderRace::RelayWithInitial(frame);
                                                             }
                                                             Ok(frame) if frame.kind == FrameKind::ServerSignaling => {
-                                                                if let Ok(ServerSignalingMsg::Pong { .. }) = ServerSignalingMsg::decode(&frame.payload)
-                                                                    && let Some((t0, tx)) = pending_ping_reply.take()
-                                                                {
-                                                                    let rtt = t0.elapsed().as_millis().min(u32::MAX as u128) as u32;
-                                                                    let _ = tx.send(Ok(rtt));
+                                                                if let Ok(ServerSignalingMsg::Pong { .. }) = ServerSignalingMsg::decode(&frame.payload) {
+                                                                    awaiting_pong_since = None;
+                                                                    if let Some((t0, tx)) = pending_ping_reply.take() {
+                                                                        let rtt = t0.elapsed().as_millis().min(u32::MAX as u128) as u32;
+                                                                        let _ = tx.send(Ok(rtt));
+                                                                    }
                                                                 }
                                                             }
                                                             Ok(_) => {}
@@ -984,17 +1036,18 @@ impl DesktopAppState {
 
                                     match outcome {
                                         ResponderRace::Quic(transport) => {
-                                            let st = Arc::clone(&state);
-                                            let ah = app.clone();
-                                            tokio::spawn(async move {
-                                                handle_inbound_transport(
-                                                    st,
-                                                    ah,
-                                                    transport,
-                                                    IpAddr::V4(Ipv4Addr::UNSPECIFIED),
-                                                    Some(session_id),
-                                                ).await;
-                                            });
+                                            if let Some(ah) = app.clone() {
+                                                let st = Arc::clone(&state);
+                                                tokio::spawn(async move {
+                                                    handle_inbound_transport(
+                                                        st,
+                                                        ah,
+                                                        transport,
+                                                        IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+                                                        Some(session_id),
+                                                    ).await;
+                                                });
+                                            }
                                         }
                                         ResponderRace::RelayWithInitial(initial_frame) => {
                                             is_registered_shared.store(false, Ordering::Release);
@@ -1005,36 +1058,38 @@ impl DesktopAppState {
                                                 None,
                                             ));
                                             let transport = SessionTransport::BlindRelay(relay);
-                                            let st = Arc::clone(&state);
-                                            let ah = app.clone();
                                             relay_takeover = true;
-                                            tokio::spawn(async move {
-                                                handle_inbound_transport(
-                                                    st,
-                                                    ah,
-                                                    transport,
-                                                    IpAddr::V4(Ipv4Addr::UNSPECIFIED),
-                                                    Some(session_id),
-                                                ).await;
-                                            });
+                                            if let Some(ah) = app.clone() {
+                                                let st = Arc::clone(&state);
+                                                tokio::spawn(async move {
+                                                    handle_inbound_transport(
+                                                        st,
+                                                        ah,
+                                                        transport,
+                                                        IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+                                                        Some(session_id),
+                                                    ).await;
+                                                });
+                                            }
                                             break;
                                         }
                                         ResponderRace::RelayPlain => {
                                             is_registered_shared.store(false, Ordering::Release);
                                             let relay = Arc::new(BlindRelayLink::spawn_on_tls(session_id, tls, None));
                                             let transport = SessionTransport::BlindRelay(relay);
-                                            let st = Arc::clone(&state);
-                                            let ah = app.clone();
                                             relay_takeover = true;
-                                            tokio::spawn(async move {
-                                                handle_inbound_transport(
-                                                    st,
-                                                    ah,
-                                                    transport,
-                                                    IpAddr::V4(Ipv4Addr::UNSPECIFIED),
-                                                    Some(session_id),
-                                                ).await;
-                                            });
+                                            if let Some(ah) = app.clone() {
+                                                let st = Arc::clone(&state);
+                                                tokio::spawn(async move {
+                                                    handle_inbound_transport(
+                                                        st,
+                                                        ah,
+                                                        transport,
+                                                        IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+                                                        Some(session_id),
+                                                    ).await;
+                                                });
+                                            }
                                             break;
                                         }
                                         ResponderRace::TlsClosed => {
@@ -1050,6 +1105,7 @@ impl DesktopAppState {
 
                 is_registered_shared.store(false, Ordering::Release);
                 if relay_takeover {
+                    backoff_idx = 0;
                     // Wait while relay session, pending prompts, or handshake run before reconnecting signaling
                     loop {
                         tokio::select! {
@@ -1606,6 +1662,100 @@ pub async fn activate_session_runtime(
     }
 }
 
+#[cfg(windows)]
+const MAX_SW_DECODE_QUEUE: usize = 3;
+
+#[cfg(windows)]
+struct SwQueuedFrame {
+    is_keyframe: bool,
+    data: Vec<u8>,
+}
+
+#[cfg(windows)]
+struct SwDecodeQueueInner {
+    frames: VecDeque<SwQueuedFrame>,
+    closed: bool,
+}
+
+#[cfg(windows)]
+struct SwDecodeQueue {
+    inner: StdMutex<SwDecodeQueueInner>,
+    cv: Condvar,
+}
+
+#[cfg(windows)]
+impl SwDecodeQueue {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            inner: StdMutex::new(SwDecodeQueueInner {
+                frames: VecDeque::with_capacity(MAX_SW_DECODE_QUEUE),
+                closed: false,
+            }),
+            cv: Condvar::new(),
+        })
+    }
+
+    /// Bounded 3-slot queue with drop-stale-to-latest-keyframe policy.
+    /// Returns `true` if frames were discarded without a keyframe recovery point
+    /// so the caller should request an IDR keyframe.
+    fn push(&self, is_keyframe: bool, data: Vec<u8>) -> bool {
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.closed {
+            return false;
+        }
+        if is_keyframe {
+            guard.frames.clear();
+            guard.frames.push_back(SwQueuedFrame { is_keyframe: true, data });
+            self.cv.notify_one();
+            return false;
+        }
+        if guard.frames.len() < MAX_SW_DECODE_QUEUE {
+            guard.frames.push_back(SwQueuedFrame {
+                is_keyframe: false,
+                data,
+            });
+            self.cv.notify_one();
+            return false;
+        }
+        if let Some(kf_idx) = guard.frames.iter().rposition(|f| f.is_keyframe)
+            && kf_idx > 0
+        {
+            guard.frames.drain(..kf_idx);
+            if guard.frames.len() < MAX_SW_DECODE_QUEUE {
+                guard.frames.push_back(SwQueuedFrame {
+                    is_keyframe: false,
+                    data,
+                });
+                self.cv.notify_one();
+                return false;
+            }
+        }
+        guard.frames.clear();
+        self.cv.notify_one();
+        true
+    }
+
+    fn pop_blocking(&self) -> Option<SwQueuedFrame> {
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            if let Some(frame) = guard.frames.pop_front() {
+                return Some(frame);
+            }
+            if guard.closed {
+                return None;
+            }
+            guard = self.cv.wait(guard).unwrap_or_else(|e| e.into_inner());
+        }
+    }
+
+    fn close(&self) {
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        guard.closed = true;
+        guard.frames.clear();
+        self.cv.notify_all();
+    }
+}
+
 fn spawn_controller_loops(
     state: Arc<DesktopAppState>,
     app: AppHandle,
@@ -1615,11 +1765,12 @@ fn spawn_controller_loops(
     mut shutdown_rx: watch::Receiver<bool>,
 ) {
     #[cfg(windows)]
-    let (dec_tx, dec_rx) = std::sync::mpsc::sync_channel::<Vec<u8>>(32);
+    let dec_queue = SwDecodeQueue::new();
     #[cfg(windows)]
     let sw_need_idr = Arc::new(AtomicBool::new(false));
     #[cfg(windows)]
     {
+        let dec_queue_worker = Arc::clone(&dec_queue);
         let st_dec = Arc::clone(&state);
         let need_idr_dec = Arc::clone(&sw_need_idr);
         std::thread::Builder::new()
@@ -1633,26 +1784,50 @@ fn spawn_controller_loops(
                     }
                 };
                 let mut rgba_scratch = Vec::with_capacity(1920 * 1080 * 4);
-                while let Ok(nal_bytes) = dec_rx.recv() {
-                    if need_idr_dec.load(Ordering::Acquire) {
+                let mut yuv_scratch = Vec::with_capacity(1920 * 1080 * 3 / 2);
+                while let Some(queued) = dec_queue_worker.pop_blocking() {
+                    if need_idr_dec.load(Ordering::Acquire) && !queued.is_keyframe {
                         continue;
                     }
-                    match dec.decode_rgba_into(&nal_bytes, &mut rgba_scratch) {
-                        Ok(Some((w, h))) => {
-                            if let Ok(ch_guard) = st_dec.video_channel.lock()
-                                && let Some(ch) = ch_guard.as_ref()
-                            {
-                                let mut packet = Vec::with_capacity(8 + rgba_scratch.len());
-                                packet.extend_from_slice(&w.to_le_bytes());
-                                packet.extend_from_slice(&h.to_le_bytes());
-                                packet.extend_from_slice(&rgba_scratch);
-                                let _ = ch.send(ipc::InvokeResponseBody::Raw(packet));
+                    let prefer_yuv = st_dec.video_prefer_yuv.load(Ordering::Acquire);
+                    if prefer_yuv {
+                        match dec.decode_i420_into(&queued.data, &mut yuv_scratch) {
+                            Ok(Some((w, h))) => {
+                                if let Ok(ch_guard) = st_dec.video_channel.lock()
+                                    && let Some(ch) = ch_guard.as_ref()
+                                {
+                                    let mut packet = Vec::with_capacity(12 + yuv_scratch.len());
+                                    packet.extend_from_slice(b"KCYV");
+                                    packet.extend_from_slice(&w.to_le_bytes());
+                                    packet.extend_from_slice(&h.to_le_bytes());
+                                    packet.extend_from_slice(&yuv_scratch);
+                                    let _ = ch.send(ipc::InvokeResponseBody::Raw(packet));
+                                }
+                            }
+                            Ok(None) => {}
+                            Err(e) => {
+                                warn!("SW H.264 I420 decode error (requesting IDR): {e}");
+                                need_idr_dec.store(true, Ordering::Release);
                             }
                         }
-                        Ok(None) => {}
-                        Err(e) => {
-                            warn!("SW H.264 decode error (requesting IDR): {e}");
-                            need_idr_dec.store(true, Ordering::Release);
+                    } else {
+                        match dec.decode_rgba_into(&queued.data, &mut rgba_scratch) {
+                            Ok(Some((w, h))) => {
+                                if let Ok(ch_guard) = st_dec.video_channel.lock()
+                                    && let Some(ch) = ch_guard.as_ref()
+                                {
+                                    let mut packet = Vec::with_capacity(8 + rgba_scratch.len());
+                                    packet.extend_from_slice(&w.to_le_bytes());
+                                    packet.extend_from_slice(&h.to_le_bytes());
+                                    packet.extend_from_slice(&rgba_scratch);
+                                    let _ = ch.send(ipc::InvokeResponseBody::Raw(packet));
+                                }
+                            }
+                            Ok(None) => {}
+                            Err(e) => {
+                                warn!("SW H.264 RGBA decode error (requesting IDR): {e}");
+                                need_idr_dec.store(true, Ordering::Release);
+                            }
                         }
                     }
                 }
@@ -1929,7 +2104,7 @@ fn spawn_controller_loops(
                                             sw_need_idr.store(false, Ordering::Release);
                                         }
                                         if sw_need_idr.load(Ordering::Acquire) {
-                                            if last_sw_idr_req.elapsed() > Duration::from_millis(800) {
+                                            if last_sw_idr_req.elapsed() > Duration::from_millis(250) {
                                                 last_sw_idr_req = Instant::now();
                                                 let _ = send_encrypted_message(
                                                     &transport,
@@ -1938,16 +2113,18 @@ fn spawn_controller_loops(
                                                 )
                                                 .await;
                                             }
-                                        } else if dec_tx.try_send(data).is_err() {
-                                            warn!("SW decode queue full; requesting IDR to keep H.264 chain intact");
+                                        } else if dec_queue.push(is_keyframe, data) {
+                                            warn!("SW decode queue saturated; dropped stale deltas and requesting IDR");
                                             sw_need_idr.store(true, Ordering::Release);
-                                            last_sw_idr_req = Instant::now();
-                                            let _ = send_encrypted_message(
-                                                &transport,
-                                                &engine,
-                                                &SessionMessage::RequestKeyframe { monitor_id },
-                                            )
-                                            .await;
+                                            if last_sw_idr_req.elapsed() > Duration::from_millis(250) {
+                                                last_sw_idr_req = Instant::now();
+                                                let _ = send_encrypted_message(
+                                                    &transport,
+                                                    &engine,
+                                                    &SessionMessage::RequestKeyframe { monitor_id },
+                                                )
+                                                .await;
+                                            }
                                         }
                                     }
                                     #[cfg(not(windows))]
@@ -2010,6 +2187,7 @@ fn spawn_controller_loops(
         }
         #[cfg(windows)]
         {
+            dec_queue.close();
             controller_input_allowed.store(false, Ordering::Release);
             state.viewport_grab_wanted.store(false, Ordering::Release);
             kconnect_win_media::set_keyboard_grab_enabled(false);
@@ -2043,21 +2221,22 @@ fn start_host_video_worker(
     engine: Arc<Mutex<SessionEngine>>,
     capturer_holder: Arc<StdMutex<Option<kconnect_win_media::WinScreenCapturer>>>,
     force_idr: Arc<AtomicBool>,
-    target_quality: Arc<StdMutex<(u32, u8)>>,
+    target_quality: Arc<StdMutex<(u32, u8, u32)>>,
     quality_dirty: Arc<AtomicBool>,
     monitor_id: u32,
     fps: u8,
     bitrate: u32,
-) -> Option<watch::Sender<bool>> {
-    let (raw_tx, raw_rx) = std::sync::mpsc::sync_channel::<kconnect_core::RawBgraFrame>(3);
+    max_encode_width: u32,
+) -> Option<(watch::Sender<bool>, Arc<kconnect_win_media::capture::LatestFrameSlot>)> {
+    let latest_slot = kconnect_win_media::capture::LatestFrameSlot::new();
     let (recycle_tx, recycle_rx) = kconnect_win_media::WinScreenCapturer::create_recycle_pool();
     let mut cap = kconnect_win_media::WinScreenCapturer::new(fps);
-    if let Err(e) = cap.start_capture_with_pool(monitor_id, raw_tx, Some(recycle_rx)) {
+    if let Err(e) = cap.start_capture_latest(monitor_id, Arc::clone(&latest_slot), Some(recycle_rx)) {
         warn!("Host video capture start failed: {e}");
         return None;
     }
     *capturer_holder.lock().unwrap() = Some(cap);
-    force_idr.store(true, Ordering::Relaxed);
+    force_idr.store(true, Ordering::Release);
 
     let (vid_stop_tx, mut vid_stop_rx) = watch::channel(false);
     let (enc_tx, mut enc_rx) = mpsc::channel::<SessionMessage>(4);
@@ -2067,62 +2246,91 @@ fn start_host_video_worker(
     let idr_flag = Arc::clone(&force_idr);
     let tq_enc = Arc::clone(&target_quality);
     let qd_enc = Arc::clone(&quality_dirty);
+    let slot_enc = Arc::clone(&latest_slot);
 
     std::thread::Builder::new()
         .name("kconnect-h264-enc".into())
         .spawn(move || {
             let mut codec = kconnect_win_media::HybridH264Encoder::new(bitrate, fps);
+            codec.set_max_encode_width(max_encode_width);
             let mut logged_raw = false;
             let mut logged_backend = false;
-            while let Ok(mut raw) = raw_rx.recv() {
-                if !logged_raw {
-                    logged_raw = true;
-                    info!(width = raw.width, height = raw.height, stride = raw.stride, bytes = raw.bgra.len(), "Host captured first raw frame");
-                }
+            let mut last_raw: Option<kconnect_core::RawBgraFrame> = None;
+            let mut wake_seq: u64 = 0;
+
+            loop {
+                let wait_outcome = slot_enc.wait_or_take(&mut wake_seq);
                 if *enc_stop_rx.borrow() {
-                    let _ = recycle_tx.try_send(raw.bgra);
                     break;
                 }
-                while let Ok(newer) = raw_rx.try_recv() {
-                    let _ = recycle_tx.try_send(raw.bgra);
-                    raw = newer;
-                }
-                if qd_enc.swap(false, Ordering::Relaxed)
+                let had_new_frame = match wait_outcome {
+                    kconnect_win_media::capture::LatestFrameWait::Closed => break,
+                    kconnect_win_media::capture::LatestFrameWait::Frame(mut newer) => {
+                        while let Some(even_newer) = slot_enc.try_take() {
+                            let _ = recycle_tx.try_send(newer.bgra);
+                            newer = even_newer;
+                        }
+                        if !logged_raw {
+                            logged_raw = true;
+                            info!(
+                                width = newer.width,
+                                height = newer.height,
+                                stride = newer.stride,
+                                bytes = newer.bgra.len(),
+                                "Host captured first raw frame"
+                            );
+                        }
+                        if let Some(prev) = last_raw.replace(newer) {
+                            let _ = recycle_tx.try_send(prev.bgra);
+                        }
+                        true
+                    }
+                    kconnect_win_media::capture::LatestFrameWait::Woken => false,
+                };
+
+                if qd_enc.swap(false, Ordering::AcqRel)
                     && let Ok(q) = tq_enc.lock()
                 {
                     let _ = codec.reconfigure_bitrate(q.0, q.1);
+                    codec.set_max_encode_width(q.2);
                 }
-                let idr = idr_flag.swap(false, Ordering::Relaxed);
-                // Pace to transport backpressure without sleeping 15.6ms on Windows:
-                // drain to latest raw frame and skip non-IDR delta encoding while keeping reference chain intact.
-                if tr_pressure.video_queue_pressure() >= 2 {
-                    while let Ok(newer) = raw_rx.try_recv() {
-                        let _ = recycle_tx.try_send(raw.bgra);
-                        raw = newer;
-                    }
-                    if !idr && !idr_flag.load(Ordering::Relaxed) {
-                        let _ = recycle_tx.try_send(raw.bgra);
-                        continue;
-                    }
+
+                let idr = idr_flag.swap(false, Ordering::AcqRel);
+                if !had_new_frame && !idr {
+                    continue;
                 }
+
+                // Pre-check transport backpressure before encoding delta frames:
+                // skip delta encode cleanly without touching reference chain or forcing IDR.
+                if tr_pressure.video_queue_pressure() >= 2 && !idr && !idr_flag.load(Ordering::Acquire) {
+                    continue;
+                }
+
+                let Some(raw) = last_raw.as_ref() else {
+                    continue;
+                };
                 let enc_res = codec.encode_bgra(raw.width, raw.height, raw.stride, &raw.bgra, idr);
-                let monitor_id = raw.monitor_id;
-                let timestamp_us = raw.timestamp_us;
-                let _ = recycle_tx.try_send(raw.bgra);
+                let frame_mon_id = raw.monitor_id;
+                let frame_ts_us = raw.timestamp_us;
                 match enc_res {
                     Ok(Some(enc)) => {
                         if !logged_backend {
                             logged_backend = true;
-                            info!(backend = %codec.backend_name(), width = enc.width, height = enc.height, "Host video encoder streaming");
+                            info!(
+                                backend = %codec.backend_name(),
+                                width = enc.width,
+                                height = enc.height,
+                                "Host video encoder streaming"
+                            );
                         }
                         if enc.data.is_empty() {
                             continue;
                         }
                         let msg = SessionMessage::VideoFrame {
-                            monitor_id,
+                            monitor_id: frame_mon_id,
                             width: enc.width,
                             height: enc.height,
-                            timestamp_us,
+                            timestamp_us: frame_ts_us,
                             is_keyframe: enc.is_keyframe,
                             codec: kconnect_proto::VideoCodec::H264,
                             data: enc.data,
@@ -2130,8 +2338,8 @@ fn start_host_video_worker(
                         match enc_tx.try_send(msg) {
                             Ok(()) => {}
                             Err(mpsc::error::TrySendError::Full(_)) => {
-                                // Encoder already updated reference state; force IDR on next frame so P-chain stays valid
-                                idr_flag.store(true, Ordering::Relaxed);
+                                // Encoder already advanced reference picture state; request IDR on next frame.
+                                idr_flag.store(true, Ordering::Release);
                             }
                             Err(mpsc::error::TrySendError::Closed(_)) => break,
                         }
@@ -2142,15 +2350,21 @@ fn start_host_video_worker(
                     }
                 }
             }
+
+            if let Some(prev) = last_raw.take() {
+                let _ = recycle_tx.try_send(prev.bgra);
+            }
         })
         .ok();
 
+    let slot_stop = Arc::clone(&latest_slot);
     tokio::spawn(async move {
         let mut logged_sent = false;
         loop {
             tokio::select! {
                 _ = vid_stop_rx.changed() => {
                     if *vid_stop_rx.borrow() {
+                        slot_stop.close();
                         break;
                     }
                 }
@@ -2170,6 +2384,7 @@ fn start_host_video_worker(
                     }
                     if let Err(e) = send_encrypted_message(&transport, &engine, &msg).await {
                         warn!("Host video worker send failed: {e}");
+                        slot_stop.close();
                         break;
                     }
                 }
@@ -2177,7 +2392,7 @@ fn start_host_video_worker(
         }
     });
 
-    Some(vid_stop_tx)
+    Some((vid_stop_tx, latest_slot))
 }
 
 #[cfg(windows)]
@@ -2289,25 +2504,22 @@ async fn spawn_host_loops(
         transport.kind(),
         TransportKind::LanDirect | TransportKind::WanP2pQuic
     );
-    // Crisp 60 FPS desktop text on direct LAN/P2P even if legacy settings.json had lower values
-    let (base_bitrate, base_fps) = if is_direct_transport {
-        (
-            raw_base_bitrate.max(16_000).min(24_000),
-            raw_base_fps.clamp(15, 60),
-        )
+    let cfg_bitrate = raw_base_bitrate.clamp(400, 30_000);
+    let cfg_fps = raw_base_fps.clamp(10, 60);
+    // LAN/P2P starts at min(max(cfg_kbps, 16_000), 30_000) kbps @ 60 FPS & 2560px native;
+    // BlindRelay starts conservatively at min(cfg_kbps, 6_000) kbps and ramps up via AIMD.
+    let (base_bitrate, base_fps, base_max_width) = if is_direct_transport {
+        (cfg_bitrate.max(16_000).min(30_000), cfg_fps.clamp(15, 60), 2560u32)
     } else {
-        (
-            raw_base_bitrate.clamp(400, 24_000),
-            raw_base_fps.clamp(10, 60),
-        )
+        (cfg_bitrate.min(6_000), cfg_fps, 2560u32)
     };
-    let target_quality = Arc::new(StdMutex::new((base_bitrate, base_fps)));
+    let target_quality = Arc::new(StdMutex::new((base_bitrate, base_fps, base_max_width)));
     let quality_dirty = Arc::new(AtomicBool::new(false));
-    let configured_quality = Arc::new(StdMutex::new((base_bitrate, base_fps)));
+    let configured_quality = Arc::new(StdMutex::new((cfg_bitrate, cfg_fps)));
 
     #[cfg(windows)]
-    let mut video_stop_tx = if initial_permissions.view_screen {
-        start_host_video_worker(
+    let (mut video_stop_tx, mut video_latest_slot) = if initial_permissions.view_screen {
+        match start_host_video_worker(
             Arc::clone(&state),
             transport.clone(),
             Arc::clone(&engine),
@@ -2318,9 +2530,13 @@ async fn spawn_host_loops(
             initial_monitor,
             base_fps,
             base_bitrate,
-        )
+            base_max_width,
+        ) {
+            Some((tx, slot)) => (Some(tx), Some(slot)),
+            None => (None, None),
+        }
     } else {
-        None
+        (None, None)
     };
 
     #[cfg(not(windows))]
@@ -2362,7 +2578,8 @@ async fn spawn_host_loops(
         let mut ping_seq: u64 = 1;
         let latest_rtt_ms = Arc::new(AtomicU32::new(0));
         let mut ewma_rtt_ms: Option<u32> = None;
-        let mut last_quality_change = Instant::now() - Duration::from_secs(10);
+        let mut last_decrease = Instant::now() - Duration::from_secs(10);
+        let mut clean_window_start: Option<Instant> = None;
         let mut disconnect_reason: Option<String> = None;
         info!(transport = ?transport.kind(), "Host session loops started");
 
@@ -2402,6 +2619,9 @@ async fn spawn_host_loops(
                             if let Some(tx) = video_stop_tx.take() {
                                 let _ = tx.send(true);
                             }
+                            if let Some(slot) = video_latest_slot.take() {
+                                slot.close();
+                            }
                             if let Ok(mut cg) = capturer_holder.lock()
                                 && let Some(mut cap) = cg.take()
                             {
@@ -2409,8 +2629,11 @@ async fn spawn_host_loops(
                                 let _ = cap.stop();
                             }
                         } else if new_perms.view_screen && (!prev_perms.view_screen || video_stop_tx.is_none()) {
-                            let (q_kbps, q_fps) = target_quality.lock().map(|g| *g).unwrap_or((base_bitrate, base_fps));
-                            video_stop_tx = start_host_video_worker(
+                            let (q_kbps, q_fps, q_max_w) = target_quality
+                                .lock()
+                                .map(|g| *g)
+                                .unwrap_or((base_bitrate, base_fps, base_max_width));
+                            if let Some((tx, slot)) = start_host_video_worker(
                                 Arc::clone(&state),
                                 transport.clone(),
                                 Arc::clone(&engine),
@@ -2421,7 +2644,11 @@ async fn spawn_host_loops(
                                 current_monitor,
                                 q_fps,
                                 q_kbps,
-                            );
+                                q_max_w,
+                            ) {
+                                video_stop_tx = Some(tx);
+                                video_latest_slot = Some(slot);
+                            }
                         }
 
                         if !new_perms.audio && prev_perms.audio {
@@ -2482,7 +2709,10 @@ async fn spawn_host_loops(
                                     && let Some(cap) = cap_g.as_mut()
                                 {
                                     let _ = cap.switch_monitor(monitor_id);
-                                    force_idr.store(true, Ordering::Relaxed);
+                                    force_idr.store(true, Ordering::Release);
+                                    if let Some(slot) = video_latest_slot.as_ref() {
+                                        slot.wake();
+                                    }
                                 }
                                 if let Some(active) = state.active_session.lock().await.as_mut() {
                                     active.selected_monitor_id = monitor_id;
@@ -2491,19 +2721,34 @@ async fn spawn_host_loops(
                             }
                             SessionMessage::RequestKeyframe { .. } => {
                                 if current_perms.view_screen {
-                                    force_idr.store(true, Ordering::Relaxed);
+                                    force_idr.store(true, Ordering::Release);
+                                    #[cfg(windows)]
+                                    if let Some(slot) = video_latest_slot.as_ref() {
+                                        slot.wake();
+                                    }
                                 }
                             }
                             SessionMessage::QualityHint { target_fps, max_bitrate_kbps, .. } => {
-                                let clamped_kbps = max_bitrate_kbps.clamp(400, 24_000);
+                                let clamped_kbps = max_bitrate_kbps.clamp(400, 30_000);
                                 let clamped_fps = target_fps.clamp(10, 60);
+                                let initial_kbps = if is_direct_transport {
+                                    clamped_kbps.max(16_000).min(30_000)
+                                } else {
+                                    clamped_kbps.min(6_000)
+                                };
+                                let max_w = if initial_kbps < 1_500 { 1280 } else { 2560 };
+                                let eff_fps = if initial_kbps < 3_000 { clamped_fps.min(30) } else { clamped_fps };
                                 if let Ok(mut cfg) = configured_quality.lock() {
                                     *cfg = (clamped_kbps, clamped_fps);
                                 }
                                 if let Ok(mut tq) = target_quality.lock() {
-                                    *tq = (clamped_kbps, clamped_fps);
+                                    *tq = (initial_kbps, eff_fps, max_w);
                                 }
-                                quality_dirty.store(true, Ordering::Relaxed);
+                                quality_dirty.store(true, Ordering::Release);
+                                #[cfg(windows)]
+                                if let Some(slot) = video_latest_slot.as_ref() {
+                                    slot.wake();
+                                }
                             }
                             SessionMessage::Ping { timestamp_ms } => {
                                 let _ = send_encrypted_message(
@@ -2524,25 +2769,55 @@ async fn spawn_host_loops(
                                     ewma_rtt_ms = Some(smoothed_rtt);
                                     latest_rtt_ms.store(smoothed_rtt, Ordering::Relaxed);
 
-                                    // Dynamic smoothed-EWMA RTT + queue-pressure bitrate adaptation with 6s hold-down
+                                    // True AIMD controller:
+                                    // - Multiplicative decrease (* 0.65, min 600 kbps, 1.5s hold-down) on pressure >= 2 || smoothed_rtt > 200ms
+                                    // - Additive/proportional ramp (+20% per 3s clean window) up to configured ceiling
+                                    // - Drop FPS 60 -> 30 below 3000 kbps (or BlindRelay RTT > 120ms); drop max_encode_width -> 1280 below 1500 kbps
                                     let pressure = transport.video_queue_pressure();
-                                    if last_quality_change.elapsed() >= Duration::from_secs(6)
-                                        && let Ok((cfg_kbps, cfg_fps)) = configured_quality.lock().map(|g| *g)
+                                    if let Ok((cfg_kbps, cfg_fps)) = configured_quality.lock().map(|g| *g)
                                         && let Ok(mut tq) = target_quality.lock()
                                     {
-                                        let adapted_kbps = if pressure >= 2 || smoothed_rtt > 500 {
-                                            (cfg_kbps / 2).max(1200)
-                                        } else if smoothed_rtt > 300 {
-                                            ((cfg_kbps * 3) / 4).max(1800)
-                                        } else if is_direct_transport && pressure == 0 && smoothed_rtt < 35 {
-                                            cfg_kbps.max(16_000).min(24_000)
+                                        let (cur_kbps, cur_fps, cur_max_w) = *tq;
+                                        let mut next_kbps = cur_kbps;
+                                        let congested = pressure >= 2 || smoothed_rtt > 200;
+
+                                        if congested {
+                                            clean_window_start = None;
+                                            if last_decrease.elapsed() >= Duration::from_millis(1500) {
+                                                next_kbps = (cur_kbps.saturating_mul(65) / 100).max(600);
+                                                last_decrease = Instant::now();
+                                            }
                                         } else {
-                                            cfg_kbps
+                                            let win_start = clean_window_start.get_or_insert_with(Instant::now);
+                                            if win_start.elapsed() >= Duration::from_secs(3) {
+                                                let ceiling = if is_direct_transport {
+                                                    cfg_kbps.max(16_000).min(30_000)
+                                                } else {
+                                                    cfg_kbps.min(30_000)
+                                                };
+                                                next_kbps = ((cur_kbps.saturating_mul(120)) / 100)
+                                                    .max(cur_kbps.saturating_add(200))
+                                                    .min(ceiling);
+                                                clean_window_start = Some(Instant::now());
+                                            }
+                                        }
+
+                                        let next_fps = if next_kbps < 3_000
+                                            || (!is_direct_transport && smoothed_rtt > 120)
+                                        {
+                                            cfg_fps.min(30)
+                                        } else {
+                                            cfg_fps
                                         };
-                                        if tq.0 != adapted_kbps || tq.1 != cfg_fps {
-                                            *tq = (adapted_kbps, cfg_fps);
-                                            quality_dirty.store(true, Ordering::Relaxed);
-                                            last_quality_change = Instant::now();
+                                        let next_max_w = if next_kbps < 1_500 { 1280 } else { 2560 };
+
+                                        if (next_kbps, next_fps, next_max_w) != (cur_kbps, cur_fps, cur_max_w) {
+                                            *tq = (next_kbps, next_fps, next_max_w);
+                                            quality_dirty.store(true, Ordering::Release);
+                                            #[cfg(windows)]
+                                            if let Some(slot) = video_latest_slot.as_ref() {
+                                                slot.wake();
+                                            }
                                         }
                                     }
 
@@ -2623,6 +2898,9 @@ async fn spawn_host_loops(
             use kconnect_core::{AudioSource as _, InputInjector as _, PrivacyController as _};
             if let Some(tx) = video_stop_tx.take() {
                 let _ = tx.send(true);
+            }
+            if let Some(slot) = video_latest_slot.take() {
+                slot.close();
             }
             if let Some(tx) = audio_stop_tx.take() {
                 let _ = tx.send(true);
@@ -2905,6 +3183,99 @@ async fn try_punched_quic_connect(
     .ok()
 }
 
+fn local_ipv4_snapshot() -> Vec<Ipv4Addr> {
+    let mut ips: Vec<Ipv4Addr> = gather_local_ipv4_candidates(1, None)
+        .into_iter()
+        .filter_map(|sa| match sa.ip() {
+            IpAddr::V4(v4) => Some(v4),
+            IpAddr::V6(_) => None,
+        })
+        .collect();
+    ips.sort_unstable();
+    ips.dedup();
+    ips
+}
+
+async fn connect_and_register_signaling(
+    host: &str,
+    port: u16,
+    spk: [u8; 32],
+    tls_cfg: Arc<rustls::ClientConfig>,
+    server_name: rustls::pki_types::ServerName<'static>,
+    access_token: &str,
+    identity: &DeviceIdentity,
+) -> Result<(TlsStream<TcpStream>, u16), String> {
+    let connector = TlsConnector::from(tls_cfg);
+    let addr_str = format!("{host}:{port}");
+    let tcp = tokio::time::timeout(Duration::from_secs(4), async {
+        match addr_str.parse::<SocketAddr>() {
+            Ok(sa) => TcpStream::connect(sa).await,
+            Err(_) => TcpStream::connect(&addr_str).await,
+        }
+    })
+    .await
+    .map_err(|_| format!("Timed out connecting to server {addr_str}"))?
+    .map_err(|e| format!("Failed to connect to server {addr_str}: {e}"))?;
+    let _ = tcp.set_nodelay(true);
+
+    let mut tls = tokio::time::timeout(Duration::from_secs(5), connector.connect(server_name, tcp))
+        .await
+        .map_err(|_| "PQ-TLS handshake with server timed out".to_string())?
+        .map_err(|e| format!("PQ-TLS handshake with server failed: {e}"))?;
+
+    let ts_ms = now_unix_ms();
+    let (sig_ed, sig_ml) = identity.sign_register(&spk, ts_ms);
+    let pub_id = identity.public_identity();
+    let reg = ServerSignalingMsg::Register {
+        protocol_version: 1,
+        access_token: access_token.to_string(),
+        device_id: identity.device_id(),
+        ed25519_pk: pub_id.ed25519_pk,
+        mldsa65_pk: pub_id.mldsa65_pk.clone(),
+        timestamp_ms: ts_ms,
+        reg_sig_ed25519: sig_ed,
+        reg_sig_mldsa65: sig_ml,
+        capability_flags: 0x0F | CAP_AUTH_TAKEOVER,
+    };
+    write_signaling_frame(&mut tls, &reg)
+        .await
+        .map_err(|e| e.to_string())?;
+
+    let first_resp = tokio::time::timeout(Duration::from_secs(6), read_signaling_frame(&mut tls))
+        .await
+        .map_err(|_| "Timed out waiting for Register response".to_string())?
+        .map_err(|e| e.to_string())?;
+
+    let ack = match first_resp {
+        ServerSignalingMsg::TakeoverChallenge { nonce, .. } => {
+            let sig_ed25519 = identity.sign_takeover(&spk, &nonce);
+            write_signaling_frame(
+                &mut tls,
+                &ServerSignalingMsg::TakeoverResponse { nonce, sig_ed25519 },
+            )
+            .await
+            .map_err(|e| e.to_string())?;
+            tokio::time::timeout(Duration::from_secs(6), read_signaling_frame(&mut tls))
+                .await
+                .map_err(|_| "Timed out waiting for RegisterAck after TakeoverResponse".to_string())?
+                .map_err(|e| e.to_string())?
+        }
+        other => other,
+    };
+
+    match ack {
+        ServerSignalingMsg::RegisterAck {
+            accepted: true,
+            udp_stun_port,
+            ..
+        } => Ok((tls, udp_stun_port)),
+        ServerSignalingMsg::RegisterAck { reason, .. } => {
+            Err(reason.unwrap_or_else(|| "Server rejected registration".into()))
+        }
+        _ => Err("Unexpected response to Register".into()),
+    }
+}
+
 pub async fn initiate_wan_session_transport(
     state: &Arc<DesktopAppState>,
     target_device_id: DeviceId,
@@ -2979,53 +3350,17 @@ pub async fn initiate_wan_session_transport(
     let spk = profile.spk_bytes().map_err(|e| e.to_string())?;
     let tls_cfg = build_pq_tls_client_config(spk).map_err(|e| e.to_string())?;
     let server_name = server_name_for_host(&profile.host).map_err(|e| e.to_string())?;
-    let connector = TlsConnector::from(tls_cfg);
 
-    let addr_str = format!("{}:{}", profile.host, profile.port);
-    let tcp = match addr_str.parse::<SocketAddr>() {
-        Ok(sa) => TcpStream::connect(sa).await,
-        Err(_) => TcpStream::connect(&addr_str).await,
-    }
-    .map_err(|e| format!("Failed to connect to server {}: {e}", addr_str))?;
-    let _ = tcp.set_nodelay(true);
-
-    let mut tls = connector
-        .connect(server_name, tcp)
-        .await
-        .map_err(|e| format!("PQ-TLS handshake with server failed: {e}"))?;
-
-    let ts_ms = now_unix_ms();
-    let (sig_ed, sig_ml) = state.identity.sign_register(&spk, ts_ms);
-    let pub_id = state.identity.public_identity();
-    let reg = ServerSignalingMsg::Register {
-        protocol_version: 1,
-        access_token: token.unwrap_or_default(),
-        device_id: state.identity.device_id(),
-        ed25519_pk: pub_id.ed25519_pk,
-        mldsa65_pk: pub_id.mldsa65_pk.clone(),
-        timestamp_ms: ts_ms,
-        reg_sig_ed25519: sig_ed,
-        reg_sig_mldsa65: sig_ml,
-        capability_flags: 0x0F,
-    };
-    write_signaling_frame(&mut tls, &reg)
-        .await
-        .map_err(|e| e.to_string())?;
-
-    let udp_stun_port = match read_signaling_frame(&mut tls)
-        .await
-        .map_err(|e| e.to_string())?
-    {
-        ServerSignalingMsg::RegisterAck {
-            accepted: true,
-            udp_stun_port,
-            ..
-        } => udp_stun_port,
-        ServerSignalingMsg::RegisterAck { reason, .. } => {
-            return Err(reason.unwrap_or_else(|| "Server rejected registration".into()));
-        }
-        _ => return Err("Unexpected response to Register".into()),
-    };
+    let (mut tls, udp_stun_port) = connect_and_register_signaling(
+        &profile.host,
+        profile.port,
+        spk,
+        tls_cfg,
+        server_name,
+        token.as_deref().unwrap_or(""),
+        &state.identity,
+    )
+    .await?;
 
     let (udp_opt, our_candidates) =
         gather_initiator_udp_and_candidates(state, &profile.host, udp_stun_port).await;
@@ -3419,5 +3754,188 @@ mod tests {
         assert_eq!(audio_count, 15);
 
         srv.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn signaling_takeover_reconnect_succeeds_while_ghost_connection_is_open() {
+        let dir = std::env::temp_dir().join(format!("kconnect_takeover_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let state = DesktopAppState::initialize(dir.clone()).expect("init state");
+
+        let (certs, key, spk) = kconnect_core::generate_ephemeral_p2p_cert().expect("gen cert");
+        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+        let server_cfg = Arc::new(
+            rustls::ServerConfig::builder_with_provider(provider)
+                .with_safe_default_protocol_versions()
+                .unwrap()
+                .with_no_client_auth()
+                .with_single_cert(certs, key)
+                .unwrap(),
+        );
+        let acceptor = tokio_rustls::TlsAcceptor::from(server_cfg);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        {
+            let mut srv_store = state.servers.lock().await;
+            srv_store
+                .add_manual(
+                    "Takeover Test".into(),
+                    "127.0.0.1".into(),
+                    addr.port(),
+                    spk,
+                    ServerMode::Open,
+                    None,
+                    &*state.keystore,
+                )
+                .unwrap();
+        }
+
+        let expected_dev_id = state.identity.device_id();
+        let expected_ed_pk = state.identity.public_identity().ed25519_pk;
+
+        // 1. Direct fallback takeover check while an active connection is held open
+        let srv_task = tokio::spawn(async move {
+            // Connection 1 (simulates still-open ghost socket on server)
+            let (tcp1, _) = listener.accept().await.unwrap();
+            let mut tls1 = acceptor.accept(tcp1).await.unwrap();
+            let reg1 = read_signaling_frame(&mut tls1).await.unwrap();
+            match reg1 {
+                ServerSignalingMsg::Register {
+                    device_id,
+                    capability_flags,
+                    ..
+                } => {
+                    assert_eq!(device_id, expected_dev_id);
+                    assert_ne!(capability_flags & CAP_AUTH_TAKEOVER, 0);
+                }
+                other => panic!("expected Register on conn1, got {other:?}"),
+            }
+            write_signaling_frame(
+                &mut tls1,
+                &ServerSignalingMsg::RegisterAck {
+                    accepted: true,
+                    reason: None,
+                    server_time_unix_ms: now_unix_ms(),
+                    observed_tcp_addr: "127.0.0.1:1".into(),
+                    udp_stun_port: 3478,
+                },
+            )
+            .await
+            .unwrap();
+
+            // Hold tls1 open silently (never answer Ping) so watchdog fires on daemon
+            let _ghost_task = tokio::spawn(async move {
+                while let Ok(_frame) = read_signaling_frame(&mut tls1).await {}
+            });
+
+            // Connection 2 arrives while Connection 1 is still open on the server
+            let (tcp2, _) = listener.accept().await.unwrap();
+            let mut tls2 = acceptor.accept(tcp2).await.unwrap();
+            let reg2 = read_signaling_frame(&mut tls2).await.unwrap();
+            match reg2 {
+                ServerSignalingMsg::Register {
+                    device_id,
+                    ed25519_pk,
+                    capability_flags,
+                    ..
+                } => {
+                    assert_eq!(device_id, expected_dev_id);
+                    assert_eq!(ed25519_pk, expected_ed_pk);
+                    assert_ne!(capability_flags & CAP_AUTH_TAKEOVER, 0);
+                }
+                other => panic!("expected Register on conn2, got {other:?}"),
+            }
+
+            let challenge_nonce = [0xA7u8; 32];
+            write_signaling_frame(
+                &mut tls2,
+                &ServerSignalingMsg::TakeoverChallenge {
+                    nonce: challenge_nonce,
+                    server_time_unix_ms: now_unix_ms(),
+                },
+            )
+            .await
+            .unwrap();
+
+            let resp = read_signaling_frame(&mut tls2).await.unwrap();
+            match resp {
+                ServerSignalingMsg::TakeoverResponse { nonce, sig_ed25519 } => {
+                    assert_eq!(nonce, challenge_nonce);
+                    kconnect_crypto::verify_takeover_ed25519(
+                        &spk,
+                        expected_dev_id,
+                        &expected_ed_pk,
+                        &challenge_nonce,
+                        &sig_ed25519,
+                    )
+                    .expect("TakeoverResponse Ed25519 signature must verify");
+                }
+                other => panic!("expected TakeoverResponse on conn2, got {other:?}"),
+            }
+
+            write_signaling_frame(
+                &mut tls2,
+                &ServerSignalingMsg::RegisterAck {
+                    accepted: true,
+                    reason: None,
+                    server_time_unix_ms: now_unix_ms(),
+                    observed_tcp_addr: "127.0.0.1:2".into(),
+                    udp_stun_port: 3478,
+                },
+            )
+            .await
+            .unwrap();
+
+            // Connection 2 now answers Ping -> Pong cleanly
+            let ping = read_signaling_frame(&mut tls2).await.unwrap();
+            if let ServerSignalingMsg::Ping { timestamp_ms } = ping {
+                write_signaling_frame(
+                    &mut tls2,
+                    &ServerSignalingMsg::Pong {
+                        timestamp_ms,
+                        server_time_unix_ms: now_unix_ms(),
+                    },
+                )
+                .await
+                .unwrap();
+            } else {
+                panic!("expected Ping on conn2 after takeover");
+            }
+        });
+
+        // Start signaling daemon: Conn 1 registers, then goes silent on Ping,
+        // 8s keepalive + 4s pong watchdog triggers Conn 2 takeover automatically.
+        state.restart_signaling_daemon_opt(None).await;
+
+        let reconnected = tokio::time::timeout(Duration::from_secs(18), async {
+            loop {
+                let ping_tx_opt = {
+                    let sig = state.signaling.lock().await;
+                    sig.as_ref()
+                        .filter(|h| h.is_registered.load(Ordering::Acquire))
+                        .map(|h| h.ping_tx.clone())
+                };
+                if let Some(ping_tx) = ping_tx_opt {
+                    let (tx, rx) = oneshot::channel();
+                    if ping_tx.send(tx).await.is_ok()
+                        && let Ok(Ok(Ok(_rtt))) =
+                            tokio::time::timeout(Duration::from_millis(600), rx).await
+                    {
+                        break;
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(200)).await;
+            }
+        })
+        .await;
+
+        assert!(
+            reconnected.is_ok(),
+            "signaling daemon must recover via signed TakeoverChallenge without waiting for ghost expiry"
+        );
+        srv_task.await.unwrap();
+        state.stop_signaling_daemon().await;
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

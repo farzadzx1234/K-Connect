@@ -1,19 +1,22 @@
 import {
+  ArrowLeft,
+  ArrowRight,
   Check,
+  ChevronLeft,
+  ChevronRight,
+  ClipboardPaste,
   Copy,
-  FileUp,
-  FolderOpen,
+  FolderSync,
   KeyRound,
+  Link2,
   Lock,
-  Mic,
   Monitor,
-  MonitorSmartphone,
-  Radar,
-  Server,
   ShieldCheck,
   Star,
-  Wifi,
+  UserPlus,
+  Video,
 } from "lucide-react";
+import { useRef, useState, type FormEvent } from "react";
 import { useI18n } from "../lib/i18n";
 import type {
   AddressBookEntry,
@@ -21,9 +24,11 @@ import type {
   LocalDeskInfo,
   NavTab,
   ServerProfile,
+  UiTemplate,
 } from "../lib/types";
 
 interface DeskViewProps {
+  template: UiTemplate;
   deskInfo: LocalDeskInfo;
   activeServer: ServerProfile | null;
   lanPeers: LanPeer[];
@@ -32,7 +37,7 @@ interface DeskViewProps {
   connecting: boolean;
   copiedId: boolean;
   onCopyId: () => void;
-  onConnect: (target: string) => void;
+  onConnect: (target: string, unattendedPassword?: string) => void;
   onToggleFavorite: (entry: AddressBookEntry) => Promise<void>;
   onFocusAddress: () => void;
   onToggleSetPw: () => void;
@@ -43,28 +48,36 @@ interface DeskViewProps {
 const WALL_CLASSES = ["w0", "w1", "w2", "w3"] as const;
 
 export function DeskView({
+  template,
   deskInfo,
   activeServer,
   lanPeers,
   addressBook,
-  viewMode,
   connecting,
   copiedId,
   onCopyId,
   onConnect,
   onToggleFavorite,
-  onFocusAddress,
   onToggleSetPw,
   onOpenSafetyOrBook,
   onNavigate,
 }: DeskViewProps) {
-  const { t, lang } = useI18n();
+  const { t, lang, dir } = useI18n();
+  const isFa = lang === "fa";
+  const ConnectArrow = dir === "rtl" ? ArrowLeft : ArrowRight;
+  const RowChevron = dir === "rtl" ? ChevronLeft : ChevronRight;
+
+  const [remoteTarget, setRemoteTarget] = useState("");
+  const [showRemotePw, setShowRemotePw] = useState(false);
+  const [remotePw, setRemotePw] = useState("");
+  const remoteInputRef = useRef<HTMLInputElement | null>(null);
 
   const allPeers: Array<{
     key: string;
     label: string;
     deviceId: string;
     target: string;
+    subtitle: string;
     favorite: boolean;
     entry?: AddressBookEntry;
     wall: "w0" | "w1" | "w2" | "w3";
@@ -76,6 +89,11 @@ export function DeskView({
       label: c.label,
       deviceId: c.device_id,
       target: c.device_id,
+      subtitle: activeServer
+        ? isFa
+          ? `رله · ${c.device_id}`
+          : `Relay · ${c.device_id}`
+        : c.device_id,
       favorite: c.favorite,
       entry: c,
       wall: WALL_CLASSES[allPeers.length % 4],
@@ -89,26 +107,46 @@ export function DeskView({
       label: p.display_name,
       deviceId: p.device_id,
       target: `${p.device_id}@${p.addr}`,
+      subtitle: isFa ? `شبکه محلی · ${p.addr}` : `LAN · ${p.addr}`,
       favorite: false,
       wall: WALL_CLASSES[allPeers.length % 4],
     });
   }
 
-  return (
-    <div className="kc-container">
-      {/* Compact Hero Address Card inside Home page (NOT an extra chrome bar) */}
-      <section className="kc-hero-card" aria-label={t.thisDesk}>
-        <div className="kc-hero-id-group">
-          <span className="kc-hero-label">
-            {lang === "fa" ? "آدرس شما" : "Your Address"}
-          </span>
+  const handlePaste = async () => {
+    try {
+      const clip = await navigator.clipboard.readText();
+      if (clip.trim()) {
+        setRemoteTarget(clip.trim());
+      }
+    } catch {
+      // Clipboard read denied in unprivileged browser context
+    }
+  };
 
-          <span
-            className="kc-hero-id"
-            onClick={onCopyId}
-            title={t.copyId}
+  const handleSubmitConnect = (e: FormEvent) => {
+    e.preventDefault();
+    const target = remoteTarget.trim();
+    if (!target) {
+      remoteInputRef.current?.focus();
+      return;
+    }
+    onConnect(target, remotePw.trim() || undefined);
+  };
+
+  if (template === "porcelain-studio") {
+    return (
+      <div className="ps-home-stack">
+        {/* Centered Porcelain Hero */}
+        <section className="ps-hero-center" aria-label={t.thisDesk}>
+          <div className="fi-eyebrow">{t.yourDeskEyebrow}</div>
+
+          <div
+            className="ps-desk-id ltr-num"
             role="button"
             tabIndex={0}
+            title={t.copyId}
+            onClick={onCopyId}
             onKeyDown={(e) => {
               if (e.key === "Enter" || e.key === " ") {
                 e.preventDefault();
@@ -117,262 +155,392 @@ export function DeskView({
             }}
           >
             {deskInfo.device_id}
-          </span>
-        </div>
+          </div>
 
-        <div className="kc-hero-actions">
-          <button
-            type="button"
-            className="kc-hero-icon-btn"
-            onClick={onCopyId}
-            title={copiedId ? t.copied : t.copyId}
-            aria-label={t.copyId}
-          >
-            {copiedId ? <Check size={16} style={{ color: "var(--green)" }} /> : <Copy size={16} />}
-          </button>
-
-          <button
-            type="button"
-            className="kc-hero-icon-btn"
-            onClick={onToggleSetPw}
-            title={deskInfo.unattended_configured ? t.changePassword : t.setPassword}
-            aria-label={deskInfo.unattended_configured ? t.changePassword : t.setPassword}
-          >
-            <Lock size={16} />
-          </button>
-
-          <button
-            type="button"
-            className="kc-invite-pill"
-            onClick={() => onNavigate("servers")}
-          >
-            {lang === "fa" ? "دعوت" : "Invite"}
-          </button>
-        </div>
-      </section>
-
-      {/* Concept 1: 2×5 Quick Actions Grid — 100% Pure Persian in FA mode */}
-      <section aria-label={lang === "fa" ? "اقدامات سریع" : "Quick Actions"}>
-        <div className="kc-section-head">
-          <h2 className="kc-section-title">
-            {lang === "fa" ? "اقدامات سریع" : "Quick Actions"}
-          </h2>
-        </div>
-
-        <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
-          {/* Row 1: 5 Rich Signature Feature Tiles */}
-          <div className="kc-tiles-row">
-            <button
-              type="button"
-              className="kc-tile-top kc-tile-v1"
-              onClick={() => onNavigate("settings")}
-            >
-              <svg
-                viewBox="0 0 240 120"
-                preserveAspectRatio="none"
-                className="kc-tile-wave"
-                aria-hidden="true"
-              >
-                <path
-                  d="M0 68 C 55 24, 125 98, 240 32 L 240 120 L 0 120 Z"
-                  fill="rgba(133, 206, 209, 0.16)"
-                />
-                <path
-                  d="M25 18 C 95 66, 155 12, 240 58 L 240 0 L 25 0 Z"
-                  fill="rgba(62, 168, 174, 0.18)"
-                />
-                <path
-                  d="M0 54 C 75 18, 145 86, 240 18"
-                  stroke="rgba(133, 206, 209, 0.65)"
-                  strokeWidth="2.4"
-                  fill="none"
-                />
-              </svg>
-              <div style={{ flex: 1 }} />
-              <div className="kc-tile-body">
-                <div className="kc-tile-title">
-                  {lang === "fa" ? "کی‌کانکت نسخه ۱" : "K-Connect v1"}
-                </div>
-                <span className="kc-tile-pill-cta">
-                  {lang === "fa" ? "بیشتر بدانید" : "Learn more"}
-                </span>
-              </div>
+          <div className="ps-chips-row">
+            <button type="button" className="ps-chip is-accent" onClick={onCopyId}>
+              {copiedId ? <Check size={13} /> : <Copy size={13} />}
+              <span>{copiedId ? t.copied : t.copyId}</span>
             </button>
 
             <button
               type="button"
-              className="kc-tile-top kc-tile-server"
+              className="ps-chip"
               onClick={() => onNavigate("servers")}
             >
-              <div className="kc-tile-icons">
-                <Server size={20} strokeWidth={1.9} />
-              </div>
-              <div className="kc-tile-body">
-                <div className="kc-tile-title">
-                  {lang === "fa" ? "سرور اختصاصی" : "Self-Hosted Server"}
-                </div>
-                <div className="kc-tile-sub">
-                  {activeServer
-                    ? activeServer.last_rtt_ms !== null
-                      ? lang === "fa"
-                        ? `متصل · ${activeServer.last_rtt_ms} میلی‌ثانیه`
-                        : `${activeServer.name} · ${activeServer.last_rtt_ms} ms`
-                      : activeServer.name
-                    : lang === "fa"
-                    ? "افزودن سرور و لینک دعوت"
-                    : "Add your kconnect:// relay"}
-                </div>
-              </div>
+              <Link2 size={13} />
+              <span>{t.inviteLinkBtn}</span>
             </button>
 
-            <button
-              type="button"
-              className="kc-tile-top kc-tile-lan"
-              onClick={() => onNavigate("lan")}
-            >
-              <div className="kc-tile-icons">
-                <Radar size={20} strokeWidth={1.9} />
-                <Wifi size={16} strokeWidth={1.9} />
-              </div>
-              <div className="kc-tile-body">
-                <div className="kc-tile-title">
-                  {lang === "fa" ? "کشف شبکه محلی" : "LAN Discovery"}
-                </div>
-                <div className="kc-tile-sub">
-                  {lanPeers.length > 0
-                    ? lang === "fa"
-                      ? `${lanPeers.length} دستگاه آنلاین`
-                      : `${lanPeers.length} desk(s) online`
-                    : lang === "fa"
-                    ? "یافتن دستگاه‌های شبکه محلی"
-                    : "Find nearby desks on Wi-Fi"}
-                </div>
-              </div>
-            </button>
+            <span className="ps-chip" style={{ cursor: "default" }} title={deskInfo.pqc_algorithms}>
+              <ShieldCheck size={13} style={{ color: "var(--status-green-fg)" }} />
+              <span>{t.pqcVerifiedChip}</span>
+            </span>
 
-            <button
-              type="button"
-              className="kc-tile-top kc-tile-record"
-              onClick={() => onNavigate("recordings")}
-            >
-              <div className="kc-tile-icons">
-                <Monitor size={20} strokeWidth={1.9} />
-                <div className="kc-tile-rec-group">
-                  <Mic size={16} strokeWidth={1.9} />
-                  <span className="kc-rec-dot" aria-hidden="true" />
-                </div>
-              </div>
-              <div className="kc-tile-body">
-                <div className="kc-tile-title">
-                  {lang === "fa" ? "ضبط صفحه" : "Record Screen"}
-                </div>
-                <div className="kc-tile-sub">
-                  {lang === "fa" ? "مشاهده و مدیریت ضبط‌ها" : "View local MP4 recordings"}
-                </div>
-              </div>
-            </button>
-
-            <button
-              type="button"
-              className="kc-tile-top kc-tile-pqc"
-              onClick={() => onNavigate("settings")}
-              title={deskInfo.pqc_algorithms}
-            >
-              <div className="kc-tile-icons">
-                <ShieldCheck size={20} strokeWidth={1.9} />
-                <KeyRound size={17} strokeWidth={1.9} />
-              </div>
-              <div className="kc-tile-body">
-                <div className="kc-tile-title">
-                  {lang === "fa" ? "رمزنگاری کوانتومی" : "Hybrid PQC"}
-                </div>
-                <div className="kc-tile-sub">
-                  {lang === "fa" ? "حفاظت ترکیبی فعال" : "X25519 + ML-KEM-768"}
-                </div>
-              </div>
+            <button type="button" className="ps-chip" onClick={onToggleSetPw}>
+              <span
+                className={`kc-status-dot${deskInfo.unattended_configured ? " online" : ""}`}
+                style={{ width: 6, height: 6 }}
+                aria-hidden="true"
+              />
+              <span>{deskInfo.unattended_configured ? t.unattendedOnChip : t.unattendedOffChip}</span>
             </button>
           </div>
 
-          {/* Row 2: 5 Sleek Duotone Guide Tiles */}
-          <div className="kc-tiles-row">
-            <button
-              type="button"
-              className="kc-tile-guide kc-guide-connect"
-              onClick={onFocusAddress}
-            >
-              <MonitorSmartphone size={28} strokeWidth={1.55} />
-              <span>
-                {lang === "fa" ? "اتصال به میز کار راه دور" : "Connect to a remote desk"}
-              </span>
-            </button>
+          {/* Floating Pill Connect Bar */}
+          <form
+            onSubmit={handleSubmitConnect}
+            className="ps-connect-pill-form"
+            aria-label={t.remoteDeskEyebrow}
+          >
+            <div className="kc-glass-surface ps-connect-pill">
+              <Monitor size={17} style={{ color: "var(--label-2)", flexShrink: 0 }} aria-hidden="true" />
+              <input
+                ref={remoteInputRef}
+                type="text"
+                className="kc-address-input"
+                placeholder={t.enterAddressShort}
+                aria-label={t.addressPlaceholder}
+                value={remoteTarget}
+                onChange={(e) => setRemoteTarget(e.target.value)}
+              />
+              <button
+                type="button"
+                className="fi-paste-btn"
+                onClick={() => void handlePaste()}
+                title={`${t.pasteBtn} (Ctrl+V)`}
+              >
+                <ClipboardPaste size={12} aria-hidden="true" />
+                <span>{t.pasteBtn}</span>
+              </button>
+              <button
+                type="button"
+                className="fi-paste-btn"
+                style={{
+                  color: showRemotePw ? "var(--accent-text)" : "var(--label-2)",
+                  borderColor: showRemotePw ? "var(--border-accent)" : "var(--separator)",
+                }}
+                onClick={() => setShowRemotePw((v) => !v)}
+                title={t.passwordToggleTitle}
+                aria-label={t.passwordToggleTitle}
+              >
+                <KeyRound size={12} />
+              </button>
+              <button
+                type="submit"
+                className="ps-connect-cta"
+                disabled={connecting}
+              >
+                <span>{connecting ? t.connectingBtn : t.connectBtn}</span>
+                <ConnectArrow size={15} />
+              </button>
+            </div>
 
-            <button
-              type="button"
-              className="kc-tile-guide kc-guide-unattended"
-              onClick={onToggleSetPw}
-            >
-              <KeyRound size={28} strokeWidth={1.55} />
-              <span>
-                {lang === "fa" ? "تنظیم دسترسی بدون حضور" : "Unattended access setup"}
-              </span>
-            </button>
+            {showRemotePw && (
+              <div style={{ width: "100%", maxWidth: 420 }}>
+                <input
+                  type="password"
+                  className="matte-input"
+                  placeholder={t.unattendedPwPlaceholder}
+                  aria-label={t.unattendedPwLabel}
+                  value={remotePw}
+                  onChange={(e) => setRemotePw(e.target.value)}
+                />
+              </div>
+            )}
+          </form>
+        </section>
 
+        {/* Quick Connect 3-Column Grid */}
+        <section className="ps-quick-section" aria-label={t.quickConnectTitle}>
+          <div className="fi-section-head">
+            <h2 className="fi-section-title">{t.quickConnectTitle}</h2>
             <button
               type="button"
-              className="kc-tile-guide kc-guide-sas"
-              onClick={onOpenSafetyOrBook}
+              className="ps-footer-link"
+              onClick={() => onNavigate("address_book")}
             >
-              <ShieldCheck size={28} strokeWidth={1.55} />
-              <span>
-                {lang === "fa" ? "بررسی کد امنیتی" : "Verify Safety Number"}
-              </span>
-            </button>
-
-            <button
-              type="button"
-              className="kc-tile-guide kc-guide-files"
-              onClick={() => onNavigate("files")}
-            >
-              <FileUp size={28} strokeWidth={1.55} />
-              <span>
-                {lang === "fa" ? "اشتراک‌گذاری امن فایل" : "Share files securely"}
-              </span>
-            </button>
-
-            <button
-              type="button"
-              className="kc-tile-guide kc-guide-privacy"
-              onClick={() => onNavigate("settings")}
-            >
-              <Lock size={28} strokeWidth={1.55} />
-              <span>
-                {lang === "fa" ? "حریم خصوصی و قفل صفحه" : "Privacy & lock screen"}
-              </span>
+              {t.viewAll}
             </button>
           </div>
+
+          {allPeers.length === 0 ? (
+            <div
+              className="matte-card"
+              style={{
+                display: "flex",
+                alignItems: "center",
+                justifyContent: "space-between",
+                gap: 12,
+                flexWrap: "wrap",
+              }}
+            >
+              <div>
+                <div style={{ fontWeight: 600, fontSize: 13 }}>{t.emptyAllTitle}</div>
+                <div className="secondary-text">{t.emptyAllDesc}</div>
+              </div>
+              <div style={{ display: "flex", gap: 8 }}>
+                <button type="button" className="btn btn-secondary" onClick={() => onNavigate("lan")}>
+                  {t.openLanScan}
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-secondary"
+                  onClick={() => onNavigate("address_book")}
+                >
+                  {t.openAddressBook}
+                </button>
+              </div>
+            </div>
+          ) : (
+            <div className="ps-quick-grid">
+              {allPeers.slice(0, 6).map((peer, idx) => (
+                <article
+                  key={peer.key}
+                  className="ps-quick-card"
+                  role="button"
+                  tabIndex={0}
+                  onClick={() => !connecting && onConnect(peer.target)}
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter" || e.key === " ") {
+                      e.preventDefault();
+                      if (!connecting) onConnect(peer.target);
+                    }
+                  }}
+                >
+                  <div className={`ps-quick-preview ${peer.wall}`}>
+                    <span
+                      className="ltr-num"
+                      style={{
+                        fontSize: 11,
+                        fontWeight: 600,
+                        color: "#ffffff",
+                        background: "rgba(8, 22, 26, 0.56)",
+                        padding: "2px 8px",
+                        borderRadius: 9999,
+                      }}
+                    >
+                      {peer.deviceId}
+                    </span>
+                    {peer.entry && (
+                      <button
+                        type="button"
+                        aria-label={peer.favorite ? t.unpinFavoriteAria : t.pinFavoriteAria}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          void onToggleFavorite(peer.entry!);
+                        }}
+                        style={{
+                          width: 24,
+                          height: 24,
+                          borderRadius: "50%",
+                          border: "none",
+                          background: "rgba(8, 22, 26, 0.52)",
+                          color: "#ffffff",
+                          display: "inline-flex",
+                          alignItems: "center",
+                          justifyContent: "center",
+                          cursor: "pointer",
+                        }}
+                      >
+                        <Star
+                          size={12}
+                          fill={peer.favorite ? "#f5c451" : "none"}
+                          color={peer.favorite ? "#f5c451" : "#ffffff"}
+                        />
+                      </button>
+                    )}
+                  </div>
+
+                  <div className="ps-quick-body">
+                    <div style={{ minWidth: 0 }}>
+                      <div
+                        style={{
+                          fontWeight: 600,
+                          fontSize: 13.5,
+                          overflow: "hidden",
+                          textOverflow: "ellipsis",
+                          whiteSpace: "nowrap",
+                        }}
+                      >
+                        {peer.label}
+                      </div>
+                      <div
+                        className="secondary-text"
+                        style={{ display: "inline-flex", alignItems: "center", gap: 6, fontSize: 11.5 }}
+                      >
+                        <span className="kc-status-dot online" style={{ width: 6, height: 6 }} />
+                        <span className="ltr-num">{peer.subtitle}</span>
+                      </div>
+                    </div>
+
+                    {idx === 0 ? (
+                      <span
+                        className="ps-chip"
+                        style={{ height: 28, paddingInline: 11, fontSize: 11.5, color: "var(--label)" }}
+                      >
+                        <span>{t.connectAction}</span>
+                        <ConnectArrow size={13} />
+                      </span>
+                    ) : (
+                      <RowChevron size={16} style={{ color: "var(--label-2)", flexShrink: 0 }} />
+                    )}
+                  </div>
+                </article>
+              ))}
+            </div>
+          )}
+        </section>
+
+        {/* Minimal Footer Quick Links */}
+        <footer className="ps-footer-links" aria-label={isFa ? "میانبرها" : "Quick Links"}>
+          <button type="button" className="ps-footer-link" onClick={() => onNavigate("files")}>
+            <FolderSync size={14} />
+            <span>{t.navFiles}</span>
+          </button>
+          <button type="button" className="ps-footer-link" onClick={() => onNavigate("recordings")}>
+            <Video size={14} />
+            <span>{t.navRecordings}</span>
+          </button>
+          <button type="button" className="ps-footer-link" onClick={() => onNavigate("settings")}>
+            <Lock size={14} />
+            <span>{t.privacyScreenShort}</span>
+          </button>
+          <button type="button" className="ps-footer-link" onClick={onOpenSafetyOrBook}>
+            <ShieldCheck size={14} />
+            <span>{t.securityCodeShort}</span>
+          </button>
+        </footer>
+      </div>
+    );
+  }
+
+  /* ========================================================================
+     TEMPLATE 1: FLOATING ISLAND STUDIO (Default)
+     ======================================================================== */
+  return (
+    <div className="fi-home-stack">
+      {/* Split Liquid Glass Hero Island */}
+      <section className="kc-glass-surface fi-hero-island" aria-label={t.thisDesk}>
+        {/* Start Column: THIS DESK */}
+        <div className="fi-hero-col">
+          <div className="fi-eyebrow">{t.thisDeskEyebrow}</div>
+
+          <div
+            className="fi-desk-id ltr-num"
+            role="button"
+            tabIndex={0}
+            title={t.copyId}
+            onClick={onCopyId}
+            onKeyDown={(e) => {
+              if (e.key === "Enter" || e.key === " ") {
+                e.preventDefault();
+                onCopyId();
+              }
+            }}
+          >
+            {deskInfo.device_id}
+          </div>
+
+          <div className="fi-pill-row">
+            <button type="button" className="fi-chip-btn" onClick={onCopyId}>
+              {copiedId ? <Check size={13} style={{ color: "var(--status-green-fg)" }} /> : <Copy size={13} />}
+              <span>{copiedId ? t.copied : t.copyId}</span>
+            </button>
+            <button type="button" className="fi-chip-btn" onClick={() => onNavigate("servers")}>
+              <UserPlus size={13} />
+              <span>{isFa ? "دعوت" : "Invite"}</span>
+            </button>
+          </div>
+
+          <div className="fi-pqc-foot" title={deskInfo.pqc_algorithms}>
+            <ShieldCheck size={14} style={{ color: "var(--status-green-fg)" }} aria-hidden="true" />
+            <span>{t.endToEndPqcReady}</span>
+          </div>
+        </div>
+
+        <div className="fi-hero-divider" aria-hidden="true" />
+
+        {/* End Column: REMOTE DESK */}
+        <div className="fi-hero-col">
+          <div className="fi-eyebrow">{t.remoteDeskEyebrow}</div>
+
+          <form onSubmit={handleSubmitConnect} className="fi-remote-form">
+            <div className="fi-input-box">
+              <input
+                ref={remoteInputRef}
+                type="text"
+                className="kc-address-input"
+                placeholder={t.enterAddressShort}
+                aria-label={t.addressPlaceholder}
+                value={remoteTarget}
+                onChange={(e) => setRemoteTarget(e.target.value)}
+              />
+              <button
+                type="button"
+                className="fi-paste-btn"
+                onClick={() => void handlePaste()}
+                title={`${t.pasteBtn} (Ctrl+V)`}
+              >
+                <ClipboardPaste size={12} aria-hidden="true" />
+                <span>{t.pasteBtn}</span>
+              </button>
+              <button
+                type="button"
+                className="fi-paste-btn"
+                style={{
+                  paddingInline: 7,
+                  color: showRemotePw ? "var(--accent-text)" : "var(--label-2)",
+                  borderColor: showRemotePw ? "var(--border-accent)" : "var(--separator)",
+                }}
+                onClick={() => setShowRemotePw((v) => !v)}
+                title={t.passwordToggleTitle}
+                aria-label={t.passwordToggleTitle}
+              >
+                <KeyRound size={12} />
+              </button>
+            </div>
+
+            {showRemotePw && (
+              <input
+                type="password"
+                className="matte-input"
+                placeholder={t.unattendedPwPlaceholder}
+                aria-label={t.unattendedPwLabel}
+                value={remotePw}
+                onChange={(e) => setRemotePw(e.target.value)}
+              />
+            )}
+
+            <button
+              type="submit"
+              className="fi-cta-btn"
+              disabled={connecting}
+            >
+              <span>{connecting ? t.connectingBtn : t.connectToDeskCta}</span>
+              <ConnectArrow size={16} />
+            </button>
+          </form>
         </div>
       </section>
 
-      {/* Bottom Recent Sessions Section */}
-      <section aria-label={lang === "fa" ? "نشست‌های اخیر" : "Recent Sessions"}>
-        <div className="kc-section-head">
-          <h2 className="kc-section-title">
-            {lang === "fa" ? "نشست‌های اخیر" : "Recent Sessions"}
-          </h2>
-          <button
-            type="button"
-            className="kc-section-link"
-            onClick={() => onNavigate("address_book")}
-          >
-            {lang === "fa" ? "مشاهده همه" : "Show all"}
-          </button>
+      {/* Recent & Nearby 2-Column Matte Cards */}
+      <section aria-label={t.recentAndNearby}>
+        <div className="fi-section-head">
+          <h2 className="fi-section-title">{t.recentAndNearby}</h2>
+          <span className="secondary-text ltr-num" style={{ fontSize: 12 }}>
+            {allPeers.length > 0
+              ? isFa
+                ? `${allPeers.length} دستگاه`
+                : `${allPeers.length} available`
+              : t.viewAll}
+          </span>
         </div>
 
         {allPeers.length === 0 ? (
           <div
             className="matte-card"
             style={{
-              padding: "18px 20px",
               display: "flex",
               alignItems: "center",
               justifyContent: "space-between",
@@ -380,50 +548,71 @@ export function DeskView({
               flexWrap: "wrap",
             }}
           >
-            <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
-              <FolderOpen size={18} style={{ color: "var(--accent-text)", flexShrink: 0 }} />
-              <div>
-                <div style={{ fontWeight: 600, fontSize: 13 }}>
-                  {lang === "fa" ? "هنوز نشستی ثبت نشده است" : "No recent sessions yet"}
-                </div>
-                <div className="secondary-text" style={{ fontSize: 12 }}>
-                  {lang === "fa"
-                    ? "شناسه مقصد را در نوار بالا بزنید یا دستگاه‌ها را در دفترچه آدرس ذخیره کنید."
-                    : "Enter a remote address above or save peers in your Address Book."}
-                </div>
-              </div>
+            <div>
+              <div style={{ fontWeight: 600, fontSize: 13 }}>{t.emptyAllTitle}</div>
+              <div className="secondary-text">{t.emptyAllDesc}</div>
             </div>
-            <button
-              type="button"
-              className="btn btn-secondary"
-              onClick={() => onNavigate("address_book")}
-            >
-              {t.openAddressBook}
-            </button>
+            <div style={{ display: "flex", gap: 8 }}>
+              <button type="button" className="btn btn-secondary" onClick={() => onNavigate("lan")}>
+                {t.openLanScan}
+              </button>
+              <button
+                type="button"
+                className="btn btn-secondary"
+                onClick={() => onNavigate("address_book")}
+              >
+                {t.openAddressBook}
+              </button>
+            </div>
           </div>
-        ) : viewMode === "grid" ? (
-          <div className="kc-recent-grid">
-            {allPeers.map((peer) => (
-              <article
+        ) : (
+          <div className="fi-recent-grid">
+            {allPeers.slice(0, 4).map((peer) => (
+              <div
                 key={peer.key}
-                className="kc-recent-card"
-                title={peer.label}
-                onClick={() => !connecting && onConnect(peer.target)}
+                className="fi-recent-card"
                 role="button"
                 tabIndex={0}
+                onClick={() => !connecting && onConnect(peer.target)}
                 onKeyDown={(e) => {
                   if (e.key === "Enter" || e.key === " ") {
                     e.preventDefault();
-                    onConnect(peer.target);
+                    if (!connecting) onConnect(peer.target);
                   }
                 }}
               >
-                <div className={`kc-recent-art ${peer.wall}`}>
-                  <span className="kc-status-dot online" aria-hidden="true" />
+                <div style={{ display: "flex", alignItems: "center", gap: 12, minWidth: 0 }}>
+                  <div className={`fi-recent-thumb ${peer.wall}`}>
+                    <Monitor size={16} aria-hidden="true" />
+                  </div>
+                  <div style={{ minWidth: 0 }}>
+                    <div
+                      style={{
+                        fontWeight: 600,
+                        fontSize: 13.5,
+                        overflow: "hidden",
+                        textOverflow: "ellipsis",
+                        whiteSpace: "nowrap",
+                      }}
+                    >
+                      {peer.label}
+                    </div>
+                    <div
+                      className="secondary-text"
+                      style={{ display: "inline-flex", alignItems: "center", gap: 6, fontSize: 11.5 }}
+                    >
+                      <span className="kc-status-dot online" style={{ width: 6, height: 6 }} />
+                      <span className="ltr-num">{peer.subtitle}</span>
+                    </div>
+                  </div>
+                </div>
+
+                <div style={{ display: "inline-flex", alignItems: "center", gap: 6, flexShrink: 0 }}>
                   {peer.entry && (
                     <button
                       type="button"
-                      className="kc-recent-star"
+                      className="btn btn-ghost btn-icon"
+                      style={{ width: 28, height: 28, minWidth: 28 }}
                       aria-label={peer.favorite ? t.unpinFavoriteAria : t.pinFavoriteAria}
                       onClick={(e) => {
                         e.stopPropagation();
@@ -431,70 +620,41 @@ export function DeskView({
                       }}
                     >
                       <Star
-                        size={12}
+                        size={13}
                         fill={peer.favorite ? "#f5c451" : "none"}
-                        color={peer.favorite ? "#f5c451" : "#ffffff"}
+                        color={peer.favorite ? "#f5c451" : "var(--label-2)"}
                       />
                     </button>
                   )}
-                </div>
-                <div className="kc-recent-idbar">
-                  <span className="mono">{peer.deviceId}</span>
-                  <span
-                    style={{
-                      fontSize: 10.5,
-                      color: "rgba(255,255,255,0.68)",
-                      overflow: "hidden",
-                      textOverflow: "ellipsis",
-                      whiteSpace: "nowrap",
-                      maxWidth: 78,
-                    }}
-                  >
-                    {peer.label}
-                  </span>
-                </div>
-              </article>
-            ))}
-          </div>
-        ) : (
-          <div className="kc-recent-list">
-            {allPeers.map((peer) => (
-              <div key={peer.key} className="kc-recent-list-row">
-                <div style={{ display: "flex", alignItems: "center", gap: 10, minWidth: 0 }}>
-                  <span className="kc-status-dot online" aria-hidden="true" />
-                  <span style={{ fontWeight: 600 }}>{peer.label}</span>
-                  <span className="mono secondary-text">{peer.deviceId}</span>
-                </div>
-                <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
-                  {peer.entry && (
-                    <button
-                      type="button"
-                      className="btn btn-ghost btn-icon"
-                      aria-label={peer.favorite ? t.unpinFavoriteAria : t.pinFavoriteAria}
-                      onClick={() => void onToggleFavorite(peer.entry!)}
-                    >
-                      <Star
-                        size={14}
-                        fill={peer.favorite ? "var(--orange)" : "none"}
-                        color={peer.favorite ? "var(--orange)" : "var(--label-2)"}
-                      />
-                    </button>
-                  )}
-                  <button
-                    type="button"
-                    className="btn btn-primary"
-                    style={{ minHeight: 28 }}
-                    disabled={connecting}
-                    onClick={() => onConnect(peer.target)}
-                  >
-                    {t.connectAction}
-                  </button>
+                  <RowChevron size={16} style={{ color: "var(--label-2)" }} />
                 </div>
               </div>
             ))}
           </div>
         )}
       </section>
+
+      {/* Bottom Floating Quick-Action Pill Dock */}
+      <div className="fi-bottom-dock-wrap">
+        <div className="kc-glass-surface fi-bottom-dock" role="toolbar" aria-label={isFa ? "ابزارهای سریع" : "Quick Tools"}>
+          <button type="button" className="fi-dock-btn" onClick={() => onNavigate("files")}>
+            <FolderSync size={14} />
+            <span>{t.navFiles}</span>
+          </button>
+          <button type="button" className="fi-dock-btn" onClick={onToggleSetPw}>
+            <KeyRound size={14} />
+            <span>{t.unattendedAccess}</span>
+          </button>
+          <button type="button" className="fi-dock-btn" onClick={() => onNavigate("settings")}>
+            <Lock size={14} />
+            <span>{t.privacyScreenShort}</span>
+          </button>
+          <button type="button" className="fi-dock-btn" onClick={onOpenSafetyOrBook}>
+            <ShieldCheck size={14} />
+            <span>{t.securityCodeShort}</span>
+          </button>
+        </div>
+      </div>
     </div>
   );
 }

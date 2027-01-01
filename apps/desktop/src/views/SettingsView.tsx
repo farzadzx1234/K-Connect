@@ -1,13 +1,15 @@
-import { Globe, Moon, Save, Shield, ShieldAlert, ShieldCheck, ShieldOff, Sun } from "lucide-react";
+import { Check, Globe, LayoutTemplate, Moon, Save, Shield, ShieldAlert, ShieldCheck, ShieldOff, Sun } from "lucide-react";
 import { useEffect, useState, type FormEvent } from "react";
 import { useI18n } from "../lib/i18n";
-import type { AppSettings, FirewallStatus, ServiceStatus } from "../lib/types";
+import type { AppSettings, FirewallStatus, ServiceStatus, UiTemplate } from "../lib/types";
 
 interface SettingsViewProps {
   settings: AppSettings;
   serviceStatus: ServiceStatus;
   firewallStatus: FirewallStatus | null;
+  template: UiTemplate;
   theme: "light" | "dark";
+  onSelectTemplate: (next: UiTemplate) => void;
   onToggleTheme: () => void;
   onSaveSettings: (next: AppSettings) => Promise<void>;
   onStartService: () => Promise<void>;
@@ -18,7 +20,9 @@ export function SettingsView({
   settings,
   serviceStatus,
   firewallStatus,
+  template,
   theme,
+  onSelectTemplate,
   onToggleTheme,
   onSaveSettings,
   onStartService,
@@ -55,15 +59,15 @@ export function SettingsView({
         <div className="secondary-text">{t.settingsSubtitle}</div>
       </div>
 
-      {/* Language & Theme Card */}
-      <section className="matte-card">
-        <h2 className="title-2" style={{ marginBottom: 12 }}>
+      {/* Language, Theme & UI Template Card */}
+      <section className="matte-card" style={{ display: "flex", flexDirection: "column", gap: 16 }}>
+        <h2 className="title-2">
           {t.appearanceSectionTitle}
         </h2>
         <div className="grid-2">
           <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 10 }}>
             <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
-              <Globe size={16} style={{ color: "var(--brand)" }} />
+              <Globe size={16} style={{ color: "var(--accent-text)" }} />
               <span style={{ fontWeight: 500 }}>{t.languageLabel}</span>
             </div>
             <div style={{ display: "inline-flex", gap: 4 }}>
@@ -86,13 +90,108 @@ export function SettingsView({
 
           <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 10 }}>
             <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
-              {theme === "dark" ? <Moon size={16} style={{ color: "var(--brand)" }} /> : <Sun size={16} style={{ color: "var(--brand)" }} />}
+              {theme === "dark" ? (
+                <Moon size={16} style={{ color: "var(--accent-text)" }} />
+              ) : (
+                <Sun size={16} style={{ color: "var(--accent-text)" }} />
+              )}
               <span style={{ fontWeight: 500 }}>{t.themeLabel}</span>
             </div>
             <button type="button" className="btn btn-secondary" onClick={onToggleTheme}>
               {theme === "dark" ? <Sun size={14} /> : <Moon size={14} />}
               <span>{theme === "dark" ? t.themeLight : t.themeDark}</span>
             </button>
+          </div>
+        </div>
+
+        <div style={{ borderTop: "1px solid var(--separator)", paddingTop: 14 }}>
+          <div style={{ display: "flex", alignItems: "center", gap: 8, marginBottom: 10 }}>
+            <LayoutTemplate size={16} style={{ color: "var(--accent-text)" }} />
+            <span style={{ fontWeight: 600 }}>{t.templateLabel}</span>
+          </div>
+          <div className="kc-template-grid" role="radiogroup" aria-label={t.templateLabel}>
+            {(
+              [
+                {
+                  id: "floating-island" as const,
+                  title: t.templateFloatingIsland,
+                  desc: t.templateFloatingIslandDesc,
+                  previewClass: "fi",
+                },
+                {
+                  id: "porcelain-studio" as const,
+                  title: t.templatePorcelainStudio,
+                  desc: t.templatePorcelainStudioDesc,
+                  previewClass: "ps",
+                },
+              ] as const
+            ).map((opt) => {
+              const selected = template === opt.id;
+              return (
+                <button
+                  key={opt.id}
+                  type="button"
+                  role="radio"
+                  aria-checked={selected}
+                  className={`kc-template-card${selected ? " is-selected" : ""}`}
+                  onClick={() => {
+                    setDraft((prev) => ({ ...prev, ui_template: opt.id }));
+                    onSelectTemplate(opt.id);
+                  }}
+                >
+                  <div className={`kc-template-preview ${opt.previewClass}`} aria-hidden="true">
+                    {opt.id === "floating-island" ? (
+                      <div
+                        style={{
+                          width: "82%",
+                          height: 30,
+                          borderRadius: 8,
+                          background: "rgba(255,255,255,0.12)",
+                          border: "1px solid rgba(133,206,209,0.45)",
+                          display: "flex",
+                          alignItems: "center",
+                          justifyContent: "space-between",
+                          paddingInline: 10,
+                        }}
+                      >
+                        <span style={{ width: 28, height: 6, borderRadius: 3, background: "rgba(255,255,255,0.72)" }} />
+                        <span style={{ width: 32, height: 10, borderRadius: 99, background: "#85CED1" }} />
+                      </div>
+                    ) : (
+                      <div style={{ display: "flex", flexDirection: "column", alignItems: "center", gap: 6, width: "100%" }}>
+                        <span style={{ width: 42, height: 7, borderRadius: 4, background: "#111E22" }} />
+                        <div
+                          style={{
+                            width: "76%",
+                            height: 16,
+                            borderRadius: 99,
+                            background: "#FFFFFF",
+                            border: "1px solid rgba(17,30,34,0.16)",
+                            display: "flex",
+                            alignItems: "center",
+                            justifyContent: "flex-end",
+                            paddingInline: 3,
+                          }}
+                        >
+                          <span style={{ width: 24, height: 10, borderRadius: 99, background: "#0B7278" }} />
+                        </div>
+                      </div>
+                    )}
+                  </div>
+                  <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
+                    <span style={{ fontWeight: 700, fontSize: 13 }}>{opt.title}</span>
+                    {selected && (
+                      <span className="status-pill status-blue" style={{ minHeight: 20, paddingInline: 7 }}>
+                        <Check size={12} />
+                      </span>
+                    )}
+                  </div>
+                  <div className="secondary-text" style={{ fontSize: 11.5 }}>
+                    {opt.desc}
+                  </div>
+                </button>
+              );
+            })}
           </div>
         </div>
       </section>

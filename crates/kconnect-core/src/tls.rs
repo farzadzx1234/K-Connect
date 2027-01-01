@@ -4,8 +4,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use kconnect_crypto::DeviceIdentity;
 use kconnect_proto::{
-    FrameKind, MAX_SIGNALING_FRAME_BYTES, ServerSignalingMsg, WireFrame, encode_frame,
-    parse_header,
+    CAP_AUTH_TAKEOVER, FrameKind, MAX_SIGNALING_FRAME_BYTES, ServerSignalingMsg, WireFrame,
+    encode_frame, parse_header,
 };
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::crypto::{
@@ -277,14 +277,20 @@ pub async fn test_server_connection(
 
     let fut = async {
         let addr_str = format!("{host}:{port}");
-        let tcp = match addr_str.parse::<SocketAddr>() {
-            Ok(sa) => TcpStream::connect(sa).await?,
-            Err(_) => TcpStream::connect(&addr_str).await?,
-        };
+        let tcp_timeout = timeout.min(Duration::from_secs(4));
+        let tls_timeout = timeout.min(Duration::from_secs(5));
+        let tcp = tokio::time::timeout(tcp_timeout, async {
+            match addr_str.parse::<SocketAddr>() {
+                Ok(sa) => TcpStream::connect(sa).await,
+                Err(_) => TcpStream::connect(&addr_str).await,
+            }
+        })
+        .await
+        .map_err(|_| CoreError::Timeout("TCP connect timed out"))??;
         let _ = tcp.set_nodelay(true);
-        let mut tls = connector
-            .connect(server_name, tcp)
+        let mut tls = tokio::time::timeout(tls_timeout, connector.connect(server_name, tcp))
             .await
+            .map_err(|_| CoreError::Timeout("PQ-TLS handshake timed out"))?
             .map_err(|e| CoreError::Tls(e.to_string()))?;
 
         let ts_ms = SystemTime::now()
@@ -302,11 +308,23 @@ pub async fn test_server_connection(
             timestamp_ms: ts_ms,
             reg_sig_ed25519: sig_ed,
             reg_sig_mldsa65: sig_ml,
-            capability_flags: 0x0F,
+            capability_flags: 0x0F | CAP_AUTH_TAKEOVER,
         };
         write_signaling_frame(&mut tls, &reg).await?;
 
-        let ack = read_signaling_frame(&mut tls).await?;
+        let first_resp = read_signaling_frame(&mut tls).await?;
+        let ack = match first_resp {
+            ServerSignalingMsg::TakeoverChallenge { nonce, .. } => {
+                let sig_ed25519 = identity.sign_takeover(&spk, &nonce);
+                write_signaling_frame(
+                    &mut tls,
+                    &ServerSignalingMsg::TakeoverResponse { nonce, sig_ed25519 },
+                )
+                .await?;
+                read_signaling_frame(&mut tls).await?
+            }
+            other => other,
+        };
         match ack {
             ServerSignalingMsg::RegisterAck {
                 accepted,

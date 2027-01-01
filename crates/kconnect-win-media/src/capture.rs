@@ -2,7 +2,7 @@
 mod imp {
     use std::mem;
     use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-    use std::sync::{Arc, mpsc as std_mpsc};
+    use std::sync::{Arc, Condvar, Mutex, mpsc as std_mpsc};
     use std::thread::{self, JoinHandle};
     use std::time::{Duration, Instant};
 
@@ -12,7 +12,8 @@ mod imp {
     use windows::Win32::Graphics::Gdi::{
         BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BitBlt, CreateCompatibleBitmap, CreateCompatibleDC,
         DIB_RGB_COLORS, DeleteDC, DeleteObject, EnumDisplayMonitors, GetDC, GetDIBits,
-        GetMonitorInfoW, HDC, HMONITOR, MONITORINFOEXW, ReleaseDC, SRCCOPY, SelectObject,
+        GetMonitorInfoW, HBITMAP, HDC, HGDIOBJ, HMONITOR, MONITORINFOEXW, ReleaseDC, SRCCOPY,
+        SelectObject,
     };
     use windows::Win32::Media::{timeBeginPeriod, timeEndPeriod};
     use windows::Win32::System::Threading::{
@@ -50,13 +51,23 @@ mod imp {
         }
     }
 
-    pub(super) struct HighResTimer {
+    pub struct HighResTimer {
         handle: Option<HANDLE>,
         _period_guard: Option<TimePeriodGuard>,
     }
 
+    unsafe impl Send for HighResTimer {}
+    unsafe impl Sync for HighResTimer {}
+
+    impl Default for HighResTimer {
+        fn default() -> Self {
+            Self::new()
+        }
+    }
+
     impl HighResTimer {
-        pub(super) fn new() -> Self {
+        #[must_use]
+        pub fn new() -> Self {
             let period_guard = TimePeriodGuard::new(1);
             let handle = unsafe {
                 CreateWaitableTimerExW(
@@ -74,7 +85,7 @@ mod imp {
             }
         }
 
-        pub(super) fn wait_for(&self, dur: Duration) {
+        pub fn wait_for(&self, dur: Duration) {
             if dur.is_zero() {
                 return;
             }
@@ -100,6 +111,94 @@ mod imp {
                     let _ = CloseHandle(handle);
                 }
             }
+        }
+    }
+
+    /// Result of waiting on a [`LatestFrameSlot`].
+    pub enum LatestFrameWait {
+        Frame(RawBgraFrame),
+        Woken,
+        Closed,
+    }
+
+    struct LatestFrameInner {
+        frame: Option<RawBgraFrame>,
+        wake_seq: u64,
+        closed: bool,
+    }
+
+    /// Single-slot latest-frame handoff between capture and encoder (`<= 1` queue depth).
+    ///
+    /// Pushing a newer frame atomically evicts any unconsumed stale frame so the caller can
+    /// immediately recycle its `Vec<u8>` allocation and the encoder always receives the freshest
+    /// desktop frame.
+    pub struct LatestFrameSlot {
+        inner: Mutex<LatestFrameInner>,
+        cv: Condvar,
+    }
+
+    impl LatestFrameSlot {
+        #[must_use]
+        pub fn new() -> Arc<Self> {
+            Arc::new(Self {
+                inner: Mutex::new(LatestFrameInner {
+                    frame: None,
+                    wake_seq: 0,
+                    closed: false,
+                }),
+                cv: Condvar::new(),
+            })
+        }
+
+        /// Store the newest frame, returning any unconsumed previous frame for buffer recycling.
+        /// Returns `Err(frame)` once closed.
+        pub fn push(&self, frame: RawBgraFrame) -> Result<Option<RawBgraFrame>, RawBgraFrame> {
+            let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            if guard.closed {
+                return Err(frame);
+            }
+            let prev = guard.frame.replace(frame);
+            self.cv.notify_one();
+            Ok(prev)
+        }
+
+        /// Take the latest frame if present without blocking.
+        pub fn try_take(&self) -> Option<RawBgraFrame> {
+            let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            guard.frame.take()
+        }
+
+        /// Block until a frame arrives, [`Self::wake`] is called, or the slot is closed.
+        pub fn wait_or_take(&self, last_wake_seq: &mut u64) -> LatestFrameWait {
+            let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            loop {
+                if let Some(frame) = guard.frame.take() {
+                    return LatestFrameWait::Frame(frame);
+                }
+                if guard.closed {
+                    return LatestFrameWait::Closed;
+                }
+                if guard.wake_seq != *last_wake_seq {
+                    *last_wake_seq = guard.wake_seq;
+                    return LatestFrameWait::Woken;
+                }
+                guard = self.cv.wait(guard).unwrap_or_else(|e| e.into_inner());
+            }
+        }
+
+        /// Wake a waiting encoder even if no new pixel frame has arrived (e.g., IDR request on static screen).
+        pub fn wake(&self) {
+            let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            guard.wake_seq = guard.wake_seq.wrapping_add(1);
+            self.cv.notify_all();
+        }
+
+        /// Close the slot and unblock any waiting encoder.
+        pub fn close(&self) {
+            let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            guard.closed = true;
+            guard.frame.take();
+            self.cv.notify_all();
         }
     }
 
@@ -161,63 +260,202 @@ mod imp {
         Ok(list.into_iter().map(|e| (e.hmonitor, e.info)).collect())
     }
 
+    struct GdiCaptureCache {
+        screen_dc: HDC,
+        mem_dc: HDC,
+        bmp: HBITMAP,
+        old_obj: HGDIOBJ,
+        width: i32,
+        height: i32,
+    }
+
+    impl GdiCaptureCache {
+        fn new() -> Self {
+            Self {
+                screen_dc: HDC::default(),
+                mem_dc: HDC::default(),
+                bmp: HBITMAP::default(),
+                old_obj: HGDIOBJ::default(),
+                width: 0,
+                height: 0,
+            }
+        }
+
+        fn reset(&mut self) {
+            unsafe {
+                if !self.mem_dc.is_invalid() {
+                    if !self.old_obj.is_invalid() {
+                        let _ = SelectObject(self.mem_dc, self.old_obj);
+                        self.old_obj = HGDIOBJ::default();
+                    }
+                    if !self.bmp.is_invalid() {
+                        let _ = DeleteObject(self.bmp.into());
+                        self.bmp = HBITMAP::default();
+                    }
+                    let _ = DeleteDC(self.mem_dc);
+                    self.mem_dc = HDC::default();
+                } else if !self.bmp.is_invalid() {
+                    let _ = DeleteObject(self.bmp.into());
+                    self.bmp = HBITMAP::default();
+                }
+                if !self.screen_dc.is_invalid() {
+                    let _ = ReleaseDC(None, self.screen_dc);
+                    self.screen_dc = HDC::default();
+                }
+            }
+            self.width = 0;
+            self.height = 0;
+        }
+
+        fn ensure_for_size(&mut self, w: i32, h: i32) -> Result<(), CoreError> {
+            if self.width == w
+                && self.height == h
+                && !self.screen_dc.is_invalid()
+                && !self.mem_dc.is_invalid()
+                && !self.bmp.is_invalid()
+            {
+                return Ok(());
+            }
+            self.reset();
+            unsafe {
+                let screen_dc = GetDC(None);
+                if screen_dc.is_invalid() {
+                    return Err(CoreError::Provider("GetDC(NULL) failed".into()));
+                }
+                let mem_dc = CreateCompatibleDC(Some(screen_dc));
+                if mem_dc.is_invalid() {
+                    let _ = ReleaseDC(None, screen_dc);
+                    return Err(CoreError::Provider("CreateCompatibleDC failed".into()));
+                }
+                let bmp = CreateCompatibleBitmap(screen_dc, w, h);
+                if bmp.is_invalid() {
+                    let _ = DeleteDC(mem_dc);
+                    let _ = ReleaseDC(None, screen_dc);
+                    return Err(CoreError::Provider("CreateCompatibleBitmap failed".into()));
+                }
+                let old_obj = SelectObject(mem_dc, bmp.into());
+                self.screen_dc = screen_dc;
+                self.mem_dc = mem_dc;
+                self.bmp = bmp;
+                self.old_obj = old_obj;
+                self.width = w;
+                self.height = h;
+                Ok(())
+            }
+        }
+
+        fn capture(
+            &mut self,
+            mon: &MonitorInfo,
+            out_buf: &mut Vec<u8>,
+        ) -> Result<(u32, u32), CoreError> {
+            let w = mon.width as i32;
+            let h = mon.height as i32;
+            if w <= 0 || h <= 0 {
+                return Err(CoreError::Provider("invalid monitor dimensions for GDI".into()));
+            }
+            self.ensure_for_size(w, h)?;
+            unsafe {
+                let blt_ok = BitBlt(
+                    self.mem_dc,
+                    0,
+                    0,
+                    w,
+                    h,
+                    Some(self.screen_dc),
+                    mon.x,
+                    mon.y,
+                    SRCCOPY,
+                );
+                let mut copied = false;
+                if blt_ok.is_ok() {
+                    let byte_len = (w as usize) * (h as usize) * 4;
+                    out_buf.resize(byte_len, 0);
+                    let mut bi = BITMAPINFO::default();
+                    bi.bmiHeader.biSize = mem::size_of::<BITMAPINFOHEADER>() as u32;
+                    bi.bmiHeader.biWidth = w;
+                    bi.bmiHeader.biHeight = -h; // top-down BGRA
+                    bi.bmiHeader.biPlanes = 1;
+                    bi.bmiHeader.biBitCount = 32;
+                    bi.bmiHeader.biCompression = BI_RGB.0;
+                    let lines = GetDIBits(
+                        self.mem_dc,
+                        self.bmp,
+                        0,
+                        h as u32,
+                        Some(out_buf.as_mut_ptr().cast()),
+                        &mut bi,
+                        DIB_RGB_COLORS,
+                    );
+                    copied = lines == h;
+                }
+                if copied {
+                    Ok((mon.width, mon.height))
+                } else {
+                    self.reset();
+                    Err(CoreError::Provider("GDI BitBlt/GetDIBits failed".into()))
+                }
+            }
+        }
+    }
+
+    impl Drop for GdiCaptureCache {
+        fn drop(&mut self) {
+            self.reset();
+        }
+    }
+
+    #[cfg(test)]
     fn capture_monitor_gdi_bgra(
         mon: &MonitorInfo,
         out_buf: &mut Vec<u8>,
     ) -> Result<(u32, u32), CoreError> {
-        let w = mon.width as i32;
-        let h = mon.height as i32;
-        if w <= 0 || h <= 0 {
-            return Err(CoreError::Provider("invalid monitor dimensions for GDI".into()));
+        let mut cache = GdiCaptureCache::new();
+        cache.capture(mon, out_buf)
+    }
+
+    enum FrameSink {
+        Channel(std_mpsc::SyncSender<RawBgraFrame>),
+        Latest(Arc<LatestFrameSlot>),
+    }
+
+    impl FrameSink {
+        fn send(&self, raw: RawBgraFrame, pool: &mut Vec<Vec<u8>>) -> bool {
+            match self {
+                Self::Channel(tx) => match tx.try_send(raw) {
+                    Ok(()) => true,
+                    Err(std_mpsc::TrySendError::Full(mut returned)) => {
+                        returned.bgra.clear();
+                        if pool.len() < FRAME_POOL_CAPACITY {
+                            pool.push(returned.bgra);
+                        }
+                        true
+                    }
+                    Err(std_mpsc::TrySendError::Disconnected(_)) => false,
+                },
+                Self::Latest(slot) => match slot.push(raw) {
+                    Ok(Some(mut evicted)) => {
+                        evicted.bgra.clear();
+                        if pool.len() < FRAME_POOL_CAPACITY {
+                            pool.push(evicted.bgra);
+                        }
+                        true
+                    }
+                    Ok(None) => true,
+                    Err(mut rejected) => {
+                        rejected.bgra.clear();
+                        if pool.len() < FRAME_POOL_CAPACITY {
+                            pool.push(rejected.bgra);
+                        }
+                        false
+                    }
+                },
+            }
         }
-        unsafe {
-            let screen_dc = GetDC(None);
-            if screen_dc.is_invalid() {
-                return Err(CoreError::Provider("GetDC(NULL) failed".into()));
-            }
-            let mem_dc = CreateCompatibleDC(Some(screen_dc));
-            if mem_dc.is_invalid() {
-                let _ = ReleaseDC(None, screen_dc);
-                return Err(CoreError::Provider("CreateCompatibleDC failed".into()));
-            }
-            let bmp = CreateCompatibleBitmap(screen_dc, w, h);
-            if bmp.is_invalid() {
-                let _ = DeleteDC(mem_dc);
-                let _ = ReleaseDC(None, screen_dc);
-                return Err(CoreError::Provider("CreateCompatibleBitmap failed".into()));
-            }
-            let old = SelectObject(mem_dc, bmp.into());
-            let blt_ok = BitBlt(mem_dc, 0, 0, w, h, Some(screen_dc), mon.x, mon.y, SRCCOPY);
-            let mut copied = false;
-            if blt_ok.is_ok() {
-                let byte_len = (w as usize) * (h as usize) * 4;
-                out_buf.resize(byte_len, 0);
-                let mut bi = BITMAPINFO::default();
-                bi.bmiHeader.biSize = mem::size_of::<BITMAPINFOHEADER>() as u32;
-                bi.bmiHeader.biWidth = w;
-                bi.bmiHeader.biHeight = -h; // top-down BGRA
-                bi.bmiHeader.biPlanes = 1;
-                bi.bmiHeader.biBitCount = 32;
-                bi.bmiHeader.biCompression = BI_RGB.0;
-                let lines = GetDIBits(
-                    mem_dc,
-                    bmp,
-                    0,
-                    h as u32,
-                    Some(out_buf.as_mut_ptr().cast()),
-                    &mut bi,
-                    DIB_RGB_COLORS,
-                );
-                copied = lines == h;
-            }
-            SelectObject(mem_dc, old);
-            let _ = DeleteObject(bmp.into());
-            let _ = DeleteDC(mem_dc);
-            let _ = ReleaseDC(None, screen_dc);
-            if copied {
-                Ok((mon.width, mon.height))
-            } else {
-                Err(CoreError::Provider("GDI BitBlt/GetDIBits failed".into()))
+
+        fn close(&self) {
+            if let Self::Latest(slot) = self {
+                slot.close();
             }
         }
     }
@@ -230,6 +468,7 @@ mod imp {
     pub struct WinScreenCapturer {
         stop_flag: Arc<AtomicBool>,
         target_monitor_id: Arc<AtomicU32>,
+        latest_slot: Option<Arc<LatestFrameSlot>>,
         worker: Option<JoinHandle<()>>,
         target_fps: u8,
     }
@@ -240,6 +479,7 @@ mod imp {
             Self {
                 stop_flag: Arc::new(AtomicBool::new(false)),
                 target_monitor_id: Arc::new(AtomicU32::new(1)),
+                latest_slot: None,
                 worker: None,
                 target_fps: target_fps.clamp(5, 60),
             }
@@ -252,6 +492,18 @@ mod imp {
             std_mpsc::sync_channel(FRAME_POOL_CAPACITY)
         }
 
+        /// Start DXGI Desktop Duplication capture delivering only the freshest frame via [`LatestFrameSlot`].
+        pub fn start_capture_latest(
+            &mut self,
+            monitor_id: u32,
+            latest_slot: Arc<LatestFrameSlot>,
+            recycle_rx: Option<std_mpsc::Receiver<Vec<u8>>>,
+        ) -> Result<(), CoreError> {
+            let _ = self.stop();
+            self.latest_slot = Some(Arc::clone(&latest_slot));
+            self.start_capture_sink(monitor_id, FrameSink::Latest(latest_slot), recycle_rx)
+        }
+
         /// Start DXGI Desktop Duplication capture using an optional buffer recycle receiver.
         pub fn start_capture_with_pool(
             &mut self,
@@ -260,6 +512,16 @@ mod imp {
             recycle_rx: Option<std_mpsc::Receiver<Vec<u8>>>,
         ) -> Result<(), CoreError> {
             let _ = self.stop();
+            self.latest_slot = None;
+            self.start_capture_sink(monitor_id, FrameSink::Channel(frame_tx), recycle_rx)
+        }
+
+        fn start_capture_sink(
+            &mut self,
+            monitor_id: u32,
+            frame_sink: FrameSink,
+            recycle_rx: Option<std_mpsc::Receiver<Vec<u8>>>,
+        ) -> Result<(), CoreError> {
             self.stop_flag = Arc::new(AtomicBool::new(false));
             self.target_monitor_id = Arc::new(AtomicU32::new(monitor_id.max(1)));
 
@@ -277,6 +539,7 @@ mod imp {
                     let mut active_mon_id = target_monitor.load(Ordering::Relaxed);
                     let mut dup_opt: Option<DxgiDuplicationApi> = None;
                     let mut staging_opt: Option<StagingTexture> = None;
+                    let mut gdi_cache = GdiCaptureCache::new();
                     let mut pool: Vec<Vec<u8>> = Vec::with_capacity(FRAME_POOL_CAPACITY);
                     let mut next_deadline = Instant::now() + frame_interval;
                     let mut dxgi_fail_count: u32 = 0;
@@ -291,11 +554,22 @@ mod imp {
                         if desired_mon_id != active_mon_id {
                             dup_opt = None;
                             staging_opt = None;
+                            gdi_cache.reset();
+                            active_mon_info = None;
                             use_gdi_fallback = false;
                             dxgi_fail_count = 0;
                             skipped_empty_count = 0;
                             active_mon_id = desired_mon_id;
                             dxgi_started_at = Instant::now();
+                        }
+
+                        if let Some(rx) = recycle_rx.as_ref() {
+                            while let Ok(mut recycled) = rx.try_recv() {
+                                recycled.clear();
+                                if pool.len() < FRAME_POOL_CAPACITY {
+                                    pool.push(recycled);
+                                }
+                            }
                         }
 
                         if !use_gdi_fallback && dup_opt.is_none() {
@@ -358,7 +632,7 @@ mod imp {
                             }
                             if let Some(ref minfo) = active_mon_info {
                                 let mut out_buf = pool.pop().unwrap_or_default();
-                                match capture_monitor_gdi_bgra(minfo, &mut out_buf) {
+                                match gdi_cache.capture(minfo, &mut out_buf) {
                                     Ok((w, h)) => {
                                         sent_any_frame = true;
                                         let raw = RawBgraFrame {
@@ -369,17 +643,8 @@ mod imp {
                                             timestamp_us: start.elapsed().as_micros() as u64,
                                             bgra: out_buf,
                                         };
-                                        match frame_tx.try_send(raw) {
-                                            Ok(()) => {}
-                                            Err(std_mpsc::TrySendError::Full(mut returned)) => {
-                                                returned.bgra.clear();
-                                                if pool.len() < FRAME_POOL_CAPACITY {
-                                                    pool.push(returned.bgra);
-                                                }
-                                            }
-                                            Err(std_mpsc::TrySendError::Disconnected(_)) => {
-                                                break;
-                                            }
+                                        if !frame_sink.send(raw, &mut pool) {
+                                            break;
                                         }
                                     }
                                     Err(e) => {
@@ -432,14 +697,6 @@ mod imp {
                                 }
                                 skipped_empty_count = 0;
 
-                                if let Some(rx) = recycle_rx.as_ref() {
-                                    while let Ok(mut recycled) = rx.try_recv() {
-                                        recycled.clear();
-                                        if pool.len() < FRAME_POOL_CAPACITY {
-                                            pool.push(recycled);
-                                        }
-                                    }
-                                }
                                 let mut out_buf = pool.pop().unwrap_or_default();
 
                                 let width = frame.width();
@@ -496,17 +753,8 @@ mod imp {
                                         timestamp_us: start.elapsed().as_micros() as u64,
                                         bgra: out_buf,
                                     };
-                                    match frame_tx.try_send(raw) {
-                                        Ok(()) => {}
-                                        Err(std_mpsc::TrySendError::Full(mut returned)) => {
-                                            returned.bgra.clear();
-                                            if pool.len() < FRAME_POOL_CAPACITY {
-                                                pool.push(returned.bgra);
-                                            }
-                                        }
-                                        Err(std_mpsc::TrySendError::Disconnected(_)) => {
-                                            break;
-                                        }
+                                    if !frame_sink.send(raw, &mut pool) {
+                                        break;
                                     }
                                 } else {
                                     out_buf.clear();
@@ -532,7 +780,7 @@ mod imp {
                                     && let Some(ref minfo) = active_mon_info
                                 {
                                     let mut out_buf = pool.pop().unwrap_or_default();
-                                    if let Ok((w, h)) = capture_monitor_gdi_bgra(minfo, &mut out_buf) {
+                                    if let Ok((w, h)) = gdi_cache.capture(minfo, &mut out_buf) {
                                         sent_any_frame = true;
                                         let raw = RawBgraFrame {
                                             monitor_id: active_mon_id,
@@ -542,8 +790,13 @@ mod imp {
                                             timestamp_us: start.elapsed().as_micros() as u64,
                                             bgra: out_buf,
                                         };
-                                        if let Err(std_mpsc::TrySendError::Disconnected(_)) = frame_tx.try_send(raw) {
+                                        if !frame_sink.send(raw, &mut pool) {
                                             break;
+                                        }
+                                    } else {
+                                        out_buf.clear();
+                                        if pool.len() < FRAME_POOL_CAPACITY {
+                                            pool.push(out_buf);
                                         }
                                     }
                                 }
@@ -568,6 +821,7 @@ mod imp {
                             }
                         }
                     }
+                    frame_sink.close();
                 })
                 .map_err(|e| CoreError::Provider(format!("failed to spawn capture thread: {e}")))?;
 
@@ -599,6 +853,9 @@ mod imp {
 
         fn stop(&mut self) -> Result<(), CoreError> {
             self.stop_flag.store(true, Ordering::Relaxed);
+            if let Some(slot) = self.latest_slot.take() {
+                slot.close();
+            }
             if let Some(handle) = self.worker.take() {
                 let _ = handle.join();
             }
@@ -638,6 +895,56 @@ mod imp {
             let popped = rx.try_recv().expect("recv from pool");
             assert_eq!(popped.as_ptr() as usize, ptr);
             assert_eq!(popped.capacity(), cap);
+        }
+
+        #[test]
+        fn latest_frame_slot_replaces_stale_and_gdi_cache_reuses_handles() {
+            let slot = LatestFrameSlot::new();
+            let mk_frame = |ts: u64| RawBgraFrame {
+                monitor_id: 1,
+                width: 64,
+                height: 64,
+                stride: 256,
+                timestamp_us: ts,
+                bgra: vec![ts as u8; 64 * 64 * 4],
+            };
+
+            assert!(slot.push(mk_frame(1)).unwrap().is_none());
+            let evicted = slot.push(mk_frame(2)).unwrap().expect("stale frame evicted");
+            assert_eq!(evicted.timestamp_us, 1);
+
+            let mut wake_seq = 0;
+            match slot.wait_or_take(&mut wake_seq) {
+                LatestFrameWait::Frame(f) => assert_eq!(f.timestamp_us, 2),
+                _ => panic!("expected freshest frame 2"),
+            }
+
+            let slot_wake = Arc::clone(&slot);
+            let h = thread::spawn(move || {
+                thread::sleep(Duration::from_millis(10));
+                slot_wake.wake();
+            });
+            match slot.wait_or_take(&mut wake_seq) {
+                LatestFrameWait::Woken => {}
+                _ => panic!("expected Woken"),
+            }
+            h.join().unwrap();
+            slot.close();
+            assert!(matches!(slot.wait_or_take(&mut wake_seq), LatestFrameWait::Closed));
+
+            if let Ok(mons) = enumerate_monitors_internal()
+                && let Some((_, first)) = mons.first()
+            {
+                let mut cache = GdiCaptureCache::new();
+                let mut buf = Vec::new();
+                let d1 = cache.capture(first, &mut buf).expect("first cached GDI capture");
+                let h_dc = cache.mem_dc.0;
+                let h_bmp = cache.bmp.0;
+                let d2 = cache.capture(first, &mut buf).expect("second cached GDI capture");
+                assert_eq!(d1, d2);
+                assert_eq!(cache.mem_dc.0, h_dc);
+                assert_eq!(cache.bmp.0, h_bmp);
+            }
         }
 
         #[test]
@@ -702,4 +1009,7 @@ mod imp {
 }
 
 #[cfg(windows)]
-pub use imp::{WinScreenCapturer, enumerate_monitors_internal};
+pub use imp::{
+    HighResTimer, LatestFrameSlot, LatestFrameWait, WinScreenCapturer,
+    enumerate_monitors_internal,
+};

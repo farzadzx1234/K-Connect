@@ -1443,10 +1443,14 @@ pub async fn attach_video_channel(
     state: State<'_, Arc<DesktopAppState>>,
     channel: ipc::Channel<ipc::InvokeResponseBody>,
     prefer_h264: Option<bool>,
+    prefer_yuv: Option<bool>,
 ) -> Result<(), String> {
     state
         .video_prefer_h264
         .store(prefer_h264.unwrap_or(false), Ordering::Release);
+    state
+        .video_prefer_yuv
+        .store(prefer_yuv.unwrap_or(false), Ordering::Release);
     {
         let mut guard = state
             .video_channel

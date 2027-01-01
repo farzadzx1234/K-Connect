@@ -20,7 +20,7 @@ pub use handshake::{
 };
 pub use identity::{
     DeviceIdentity, MLDSA65_PUBLIC_KEY_BYTES, MLDSA65_SIGNATURE_BYTES, PublicIdentity,
-    compute_identity_fp, verify_lan_beacon, verify_register,
+    compute_identity_fp, verify_lan_beacon, verify_register, verify_takeover_ed25519,
 };
 #[cfg(all(windows, feature = "dpapi"))]
 pub use keystore::DpapiKeyStore;
@@ -117,6 +117,63 @@ mod tests {
         assert_eq!(verify_lan_beacon(&beacon).expect("verify beacon"), id.identity_fp());
         beacon.listen_port = 7445;
         assert!(verify_lan_beacon(&beacon).is_err());
+
+        // Takeover Ed25519 challenge-response sign & verify
+        let nonce = [0x9Au8; 32];
+        let takeover_sig = id.sign_takeover(&spk, &nonce);
+        verify_takeover_ed25519(
+            &spk,
+            id.device_id(),
+            &id.public_identity().ed25519_pk,
+            &nonce,
+            &takeover_sig,
+        )
+        .expect("verify takeover");
+
+        // Wrong nonce / spk / device_id / tampered signature / wrong pk must fail
+        assert!(verify_takeover_ed25519(
+            &spk,
+            id.device_id(),
+            &id.public_identity().ed25519_pk,
+            &[0x9Bu8; 32],
+            &takeover_sig,
+        )
+        .is_err());
+        assert!(verify_takeover_ed25519(
+            &[0x56u8; 32],
+            id.device_id(),
+            &id.public_identity().ed25519_pk,
+            &nonce,
+            &takeover_sig,
+        )
+        .is_err());
+        assert!(verify_takeover_ed25519(
+            &spk,
+            wrong_dev,
+            &id.public_identity().ed25519_pk,
+            &nonce,
+            &takeover_sig,
+        )
+        .is_err());
+        let mut bad_takeover = takeover_sig;
+        bad_takeover[0] ^= 0xFF;
+        assert!(verify_takeover_ed25519(
+            &spk,
+            id.device_id(),
+            &id.public_identity().ed25519_pk,
+            &nonce,
+            &bad_takeover,
+        )
+        .is_err());
+        let other_id = DeviceIdentity::generate().expect("other id");
+        assert!(verify_takeover_ed25519(
+            &spk,
+            id.device_id(),
+            &other_id.public_identity().ed25519_pk,
+            &nonce,
+            &takeover_sig,
+        )
+        .is_err());
     }
 
     #[test]

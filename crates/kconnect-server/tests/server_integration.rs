@@ -7,9 +7,9 @@ use kconnect_crypto::{
     ClientHandshake, DeviceIdentity, ServerHandshake, SessionCipher,
 };
 use kconnect_proto::{
-    ChannelId, CipherSuite, EncryptedFrameBody, FRAME_HEADER_LEN, FrameKind, RelayEnvelope,
-    ServerSignalingMsg, UdpProbeReq, UdpProbeResp, WireFrame, decode_frame, encode_frame,
-    parse_header,
+    CAP_AUTH_TAKEOVER, ChannelId, CipherSuite, EncryptedFrameBody, FRAME_HEADER_LEN, FrameKind,
+    RelayEnvelope, ServerSignalingMsg, UdpProbeReq, UdpProbeResp, WireFrame, decode_frame,
+    encode_frame, parse_header,
 };
 use kconnect_server::config::{AccessMode, ServerConfig};
 use kconnect_server::state::{MAX_PENDING_PER_PEER, RelayDirQueue};
@@ -100,10 +100,11 @@ async fn recv_signaling(stream: &mut TlsStream<TcpStream>) -> Result<ServerSigna
     ServerSignalingMsg::decode(&frame.payload).map_err(|e| e.to_string())
 }
 
-async fn register_peer(
+async fn register_peer_with_caps(
     server: &RunningServer,
     id: &DeviceIdentity,
     token: &str,
+    capability_flags: u32,
 ) -> (TlsStream<TcpStream>, ServerSignalingMsg) {
     let mut stream = connect_pq_tls(server.tcp_addr, server.spk)
         .await
@@ -119,11 +120,31 @@ async fn register_peer(
         timestamp_ms: ts,
         reg_sig_ed25519: sig_ed,
         reg_sig_mldsa65: sig_ml,
-        capability_flags: 0x0F,
+        capability_flags,
     };
     send_signaling(&mut stream, &reg).await;
-    let ack = recv_signaling(&mut stream).await.expect("recv ack");
+    let first = recv_signaling(&mut stream).await.expect("recv register response");
+    let ack = match first {
+        ServerSignalingMsg::TakeoverChallenge { nonce, .. } => {
+            let sig_ed25519 = id.sign_takeover(&server.spk, &nonce);
+            send_signaling(
+                &mut stream,
+                &ServerSignalingMsg::TakeoverResponse { nonce, sig_ed25519 },
+            )
+            .await;
+            recv_signaling(&mut stream).await.expect("recv takeover ack")
+        }
+        other => other,
+    };
     (stream, ack)
+}
+
+async fn register_peer(
+    server: &RunningServer,
+    id: &DeviceIdentity,
+    token: &str,
+) -> (TlsStream<TcpStream>, ServerSignalingMsg) {
+    register_peer_with_caps(server, id, token, 0x0F).await
 }
 
 #[tokio::test]
@@ -770,6 +791,274 @@ async fn max_pending_per_peer_cap_and_signaling_flood_guard() {
     })
     .await;
     assert!(flood_read.is_ok(), "signaling flooder must be disconnected");
+
+    server.shutdown();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn authenticated_takeover_evicts_ghost_frees_permit_and_rejects_bad_takeover() {
+    let dir = temp_data_dir("takeover");
+    let mut cfg = base_test_config(dir.clone(), AccessMode::Open);
+    cfg.max_conns_per_ip = 2;
+    cfg.auth_fail_threshold = 2;
+    cfg.auth_lockout_base_secs = 2;
+    cfg.idle_timeout_secs = 45;
+    let server = start_server(cfg).await.expect("start server");
+
+    let leg_id = DeviceIdentity::generate().expect("legitimate id");
+    let attacker_id = DeviceIdentity::generate().expect("attacker id");
+
+    // 1. Register initial connection (simulating ghost before VPN toggle / network drop)
+    let (mut ghost_stream, ghost_ack) =
+        register_peer_with_caps(&server, &leg_id, "", 0x0F | CAP_AUTH_TAKEOVER).await;
+    assert!(matches!(
+        ghost_ack,
+        ServerSignalingMsg::RegisterAck { accepted: true, .. }
+    ));
+
+    // 2. Legacy 0x0F client still receives "device_id already active"
+    let (_legacy_s, legacy_ack) = register_peer_with_caps(&server, &leg_id, "", 0x0F).await;
+    assert!(matches!(
+        legacy_ack,
+        ServerSignalingMsg::RegisterAck {
+            accepted: false,
+            reason: Some(ref r),
+            ..
+        } if r == "device_id already active"
+    ));
+    drop(_legacy_s);
+
+    // 3. Different identity claiming leg_id.device_id() even with CAP_AUTH_TAKEOVER is rejected
+    {
+        let mut s = connect_pq_tls(server.tcp_addr, server.spk).await.unwrap();
+        let ts = now_unix_ms();
+        let (sig_ed, sig_ml) = attacker_id.sign_register(&server.spk, ts);
+        send_signaling(
+            &mut s,
+            &ServerSignalingMsg::Register {
+                protocol_version: 1,
+                access_token: String::new(),
+                device_id: leg_id.device_id(),
+                ed25519_pk: attacker_id.public_identity().ed25519_pk,
+                mldsa65_pk: attacker_id.public_identity().mldsa65_pk.clone(),
+                timestamp_ms: ts,
+                reg_sig_ed25519: sig_ed,
+                reg_sig_mldsa65: sig_ml,
+                capability_flags: 0x0F | CAP_AUTH_TAKEOVER,
+            },
+        )
+        .await;
+        let ack = recv_signaling(&mut s).await.unwrap();
+        assert!(matches!(ack, ServerSignalingMsg::RegisterAck { accepted: false, .. }));
+    }
+
+    // 4. Same identity with wrong nonce / wrong signature / non-TakeoverResponse frame is rejected & penalized
+    //    without evicting the legitimate owner!
+    let mut saw_lockout_after_bad_takeover = false;
+    for bad_case in 0..3 {
+        let Ok(mut s) = connect_pq_tls(server.tcp_addr, server.spk).await else {
+            saw_lockout_after_bad_takeover = true;
+            break;
+        };
+        let ts = now_unix_ms();
+        let (sig_ed, sig_ml) = leg_id.sign_register(&server.spk, ts);
+        send_signaling(
+            &mut s,
+            &ServerSignalingMsg::Register {
+                protocol_version: 1,
+                access_token: String::new(),
+                device_id: leg_id.device_id(),
+                ed25519_pk: leg_id.public_identity().ed25519_pk,
+                mldsa65_pk: leg_id.public_identity().mldsa65_pk.clone(),
+                timestamp_ms: ts,
+                reg_sig_ed25519: sig_ed,
+                reg_sig_mldsa65: sig_ml,
+                capability_flags: 0x0F | CAP_AUTH_TAKEOVER,
+            },
+        )
+        .await;
+        let chal = recv_signaling(&mut s).await.unwrap();
+        match chal {
+            ServerSignalingMsg::TakeoverChallenge { nonce, .. } => {
+                match bad_case {
+                    0 => {
+                        // Wrong signature
+                        let mut bad_sig = leg_id.sign_takeover(&server.spk, &nonce);
+                        bad_sig[0] ^= 0xFF;
+                        send_signaling(
+                            &mut s,
+                            &ServerSignalingMsg::TakeoverResponse {
+                                nonce,
+                                sig_ed25519: bad_sig,
+                            },
+                        )
+                        .await;
+                    }
+                    1 => {
+                        // Wrong nonce
+                        let mut wrong_nonce = nonce;
+                        wrong_nonce[0] ^= 0xFF;
+                        let sig_wrong_nonce = leg_id.sign_takeover(&server.spk, &wrong_nonce);
+                        send_signaling(
+                            &mut s,
+                            &ServerSignalingMsg::TakeoverResponse {
+                                nonce: wrong_nonce,
+                                sig_ed25519: sig_wrong_nonce,
+                            },
+                        )
+                        .await;
+                    }
+                    _ => {
+                        // Non-TakeoverResponse message
+                        send_signaling(&mut s, &ServerSignalingMsg::Ping { timestamp_ms: 1 }).await;
+                    }
+                }
+                let ack = recv_signaling(&mut s).await.unwrap();
+                assert!(matches!(ack, ServerSignalingMsg::RegisterAck { accepted: false, .. }));
+            }
+            ServerSignalingMsg::RegisterAck { accepted: false, .. } => {
+                saw_lockout_after_bad_takeover = true;
+                break;
+            }
+            other => panic!("unexpected response during bad takeover test: {other:?}"),
+        }
+    }
+    assert!(
+        saw_lockout_after_bad_takeover,
+        "repeated failed takeover attempts must trigger IP auth lockout"
+    );
+
+    // Owner is still alive and responsive after rejected takeover attempts
+    send_signaling(&mut ghost_stream, &ServerSignalingMsg::Ping { timestamp_ms: 101 }).await;
+    let pong_owner = recv_signaling(&mut ghost_stream).await.unwrap();
+    assert!(matches!(
+        pong_owner,
+        ServerSignalingMsg::Pong {
+            timestamp_ms: 101,
+            ..
+        }
+    ));
+
+    // Wait for 2s lockout to clear, then legitimate CAP_AUTH_TAKEOVER succeeds immediately!
+    tokio::time::sleep(Duration::from_millis(2200)).await;
+    let (mut takeover_stream_1, tk_ack_1) =
+        register_peer_with_caps(&server, &leg_id, "", 0x0F | CAP_AUTH_TAKEOVER).await;
+    assert!(matches!(
+        tk_ack_1,
+        ServerSignalingMsg::RegisterAck { accepted: true, .. }
+    ));
+
+    // Ghost connection is evicted immediately (no waiting for 45s idle timeout)
+    let ghost_read = tokio::time::timeout(Duration::from_secs(2), recv_wire(&mut ghost_stream))
+        .await
+        .expect("ghost eviction must not wait for idle timeout");
+    assert!(ghost_read.is_err(), "ghost connection must be closed on takeover");
+    drop(ghost_stream);
+
+    // Takeover #2 succeeds even with max_conns_per_ip = 2, proving ConnPermit was freed,
+    // and dropping takeover_stream_1 does NOT unregister takeover_stream_2's conn_id!
+    let (mut takeover_stream_2, tk_ack_2) =
+        register_peer_with_caps(&server, &leg_id, "", 0x0F | CAP_AUTH_TAKEOVER).await;
+    assert!(matches!(
+        tk_ack_2,
+        ServerSignalingMsg::RegisterAck { accepted: true, .. }
+    ));
+    let old_read =
+        tokio::time::timeout(Duration::from_secs(2), recv_wire(&mut takeover_stream_1))
+            .await
+            .expect("old takeover eviction timeout");
+    assert!(old_read.is_err());
+    drop(takeover_stream_1);
+
+    // Give server a moment to complete unregister_peer for the evicted conn_id, then verify new conn_id is still active
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    send_signaling(
+        &mut takeover_stream_2,
+        &ServerSignalingMsg::Ping { timestamp_ms: 202 },
+    )
+    .await;
+    let pong_new = recv_signaling(&mut takeover_stream_2).await.unwrap();
+    assert!(matches!(
+        pong_new,
+        ServerSignalingMsg::Pong {
+            timestamp_ms: 202,
+            ..
+        }
+    ));
+
+    server.shutdown();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn relay_burst_overflow_does_not_delete_active_relay_session() {
+    let dir = temp_data_dir("relay_overflow");
+    let mut cfg = base_test_config(dir.clone(), AccessMode::Open);
+    cfg.relay_queue_cap_bytes = 64 * 1024;
+    let server = start_server(cfg).await.expect("start server");
+
+    let peer_a = DeviceIdentity::generate().unwrap();
+    let peer_b = DeviceIdentity::generate().unwrap();
+    let (mut stream_a, _) =
+        register_peer_with_caps(&server, &peer_a, "", 0x0F | CAP_AUTH_TAKEOVER).await;
+    let (mut stream_b, _) =
+        register_peer_with_caps(&server, &peer_b, "", 0x0F | CAP_AUTH_TAKEOVER).await;
+
+    let session_id = [0xD4u8; 16];
+    send_signaling(
+        &mut stream_a,
+        &ServerSignalingMsg::ConnectRequest {
+            target_device_id: peer_b.device_id(),
+            session_id,
+            reflexive_candidates: vec![],
+        },
+    )
+    .await;
+    let _ = recv_signaling(&mut stream_b).await.unwrap();
+    send_signaling(
+        &mut stream_b,
+        &ServerSignalingMsg::ConnectAccept {
+            session_id,
+            reflexive_candidates: vec![],
+            relay_ready: true,
+        },
+    )
+    .await;
+    let _ = recv_signaling(&mut stream_a).await.unwrap();
+
+    // Send an oversized RelayEnvelope (> 64 KiB cap) so try_reserve returns None.
+    // Server must drop only that packet without deleting the RelaySession!
+    let huge_env = RelayEnvelope {
+        session_id,
+        opaque_ciphertext: vec![0x77u8; 80 * 1024],
+    };
+    send_wire(
+        &mut stream_a,
+        FrameKind::RelayEnvelope,
+        &huge_env.encode().unwrap(),
+    )
+    .await;
+
+    // Immediately follow with a normal RelayEnvelope -> must still be forwarded to Peer B!
+    let small_env = RelayEnvelope {
+        session_id,
+        opaque_ciphertext: b"session-still-alive".to_vec(),
+    };
+    send_wire(
+        &mut stream_a,
+        FrameKind::RelayEnvelope,
+        &small_env.encode().unwrap(),
+    )
+    .await;
+
+    let recv_b = tokio::time::timeout(Duration::from_secs(2), recv_wire(&mut stream_b))
+        .await
+        .expect("Peer B recv timeout")
+        .expect("Peer B must still receive frames after transient overflow");
+    assert_eq!(recv_b.kind, FrameKind::RelayEnvelope);
+    let decoded = RelayEnvelope::decode(&recv_b.payload).unwrap();
+    assert_eq!(decoded.opaque_ciphertext, b"session-still-alive");
 
     server.shutdown();
     let _ = std::fs::remove_dir_all(&dir);

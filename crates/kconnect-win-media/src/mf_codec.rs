@@ -3,6 +3,7 @@ mod imp {
     use std::ffi::c_void;
     use std::ptr;
 
+    use crate::capture::HighResTimer;
     use kconnect_core::{CoreError, EncodedVideoFrame};
     use windows::Win32::Media::MediaFoundation::{
         CODECAPI_AVEncCommonMaxBitRate, CODECAPI_AVEncCommonMeanBitRate,
@@ -15,12 +16,14 @@ mod imp {
         MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, MFT_MESSAGE_NOTIFY_END_OF_STREAM,
         MFT_MESSAGE_NOTIFY_START_OF_STREAM, MFT_OUTPUT_DATA_BUFFER,
         MFT_OUTPUT_STREAM_PROVIDES_SAMPLES, MFT_REGISTER_TYPE_INFO, MFCreateMediaType,
-        MFCreateMemoryBuffer, MFCreateSample, MFMediaType_Video, MFSampleExtension_CleanPoint,
-        MFShutdown, MFStartup, MFTEnumEx, MFVideoFormat_H264, MFVideoFormat_NV12,
-        MFVideoInterlace_Progressive, MF_E_TRANSFORM_NEED_MORE_INPUT, MF_MT_AVG_BITRATE,
-        MF_MT_DEFAULT_STRIDE, MF_MT_FRAME_RATE, MF_MT_FRAME_SIZE, MF_MT_INTERLACE_MODE,
-        MF_MT_MAJOR_TYPE, MF_MT_MPEG2_PROFILE, MF_MT_SUBTYPE, MF_TRANSFORM_ASYNC_UNLOCK,
-        MF_VERSION, eAVEncCommonRateControlMode_LowDelayVBR, eAVEncH264VProfile_Base,
+        MFCreateMemoryBuffer, MFCreateSample, MFMediaType_Video, MFNominalRange_16_235,
+        MFSampleExtension_CleanPoint, MFShutdown, MFStartup, MFTEnumEx, MFVideoFormat_H264,
+        MFVideoFormat_NV12, MFVideoInterlace_Progressive, MFVideoTransferMatrix_BT601,
+        MF_E_TRANSFORM_NEED_MORE_INPUT, MF_MT_AVG_BITRATE, MF_MT_DEFAULT_STRIDE,
+        MF_MT_FRAME_RATE, MF_MT_FRAME_SIZE, MF_MT_INTERLACE_MODE, MF_MT_MAJOR_TYPE,
+        MF_MT_MPEG2_PROFILE, MF_MT_SUBTYPE, MF_MT_VIDEO_NOMINAL_RANGE, MF_MT_YUV_MATRIX,
+        MF_TRANSFORM_ASYNC_UNLOCK, MF_VERSION, eAVEncCommonRateControlMode_LowDelayVBR,
+        eAVEncH264VProfile_Base,
     };
     use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx, CoTaskMemFree};
     use windows::Win32::System::Variant::VARIANT;
@@ -270,6 +273,7 @@ mod imp {
         nv12_scratch: Vec<u8>,
         cached_sps_pps: Vec<u8>,
         adapter_name: String,
+        timer: HighResTimer,
     }
 
     unsafe impl Send for MfHwH264Encoder {}
@@ -439,6 +443,8 @@ mod imp {
                     .SetUINT32(&MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive.0 as u32)
                     .map_err(|e| CoreError::Provider(e.to_string()))?;
                 let _ = out_type.SetUINT32(&MF_MT_MPEG2_PROFILE, eAVEncH264VProfile_Base.0 as u32);
+                let _ = out_type.SetUINT32(&MF_MT_YUV_MATRIX, MFVideoTransferMatrix_BT601.0 as u32);
+                let _ = out_type.SetUINT32(&MF_MT_VIDEO_NOMINAL_RANGE, MFNominalRange_16_235.0 as u32);
 
                 mft.SetOutputType(output_stream_id, &out_type, 0)
                     .map_err(|e| CoreError::Provider(format!("MF SetOutputType(H264) failed: {e}")))?;
@@ -462,6 +468,8 @@ mod imp {
                     .SetUINT32(&MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive.0 as u32)
                     .map_err(|e| CoreError::Provider(e.to_string()))?;
                 let _ = in_type.SetUINT32(&MF_MT_DEFAULT_STRIDE, w);
+                let _ = in_type.SetUINT32(&MF_MT_YUV_MATRIX, MFVideoTransferMatrix_BT601.0 as u32);
+                let _ = in_type.SetUINT32(&MF_MT_VIDEO_NOMINAL_RANGE, MFNominalRange_16_235.0 as u32);
 
                 mft.SetInputType(input_stream_id, &in_type, 0)
                     .map_err(|e| CoreError::Provider(format!("MF SetInputType(NV12) failed: {e}")))?;
@@ -508,6 +516,7 @@ mod imp {
                     nv12_scratch: Vec::with_capacity(nv12_bytes),
                     cached_sps_pps: Vec::with_capacity(128),
                     adapter_name,
+                    timer: HighResTimer::new(),
                 })
             }
         }
@@ -543,6 +552,10 @@ mod imp {
                     let _ = api.SetValue(&CODECAPI_AVEncCommonMeanBitRate, &v_mean);
                     let v_max = VARIANT::from(max_bps);
                     let _ = api.SetValue(&CODECAPI_AVEncCommonMaxBitRate, &v_max);
+                    if target_fps != self.fps {
+                        let v_gop = VARIANT::from(u32::from(target_fps) * 2);
+                        let _ = api.SetValue(&CODECAPI_AVEncMPVGOPSize, &v_gop);
+                    }
                 }
             }
             self.bitrate_kbps = target_kbps;
@@ -692,6 +705,7 @@ mod imp {
                     };
                     let mut input_sent = false;
                     let mut latest_out: Option<EncodedVideoFrame> = None;
+                    let mut spin_polls: u8 = 0;
                     let poll_deadline = std::time::Instant::now() + std::time::Duration::from_millis(250);
                     let no_wait = MEDIA_EVENT_GENERATOR_GET_EVENT_FLAGS(MF_EVENT_FLAG_NO_WAIT_U32);
 
@@ -708,6 +722,7 @@ mod imp {
 
                         match eg.GetEvent(no_wait) {
                             Ok(ev) => {
+                                spin_polls = 0;
                                 let ev_type = ev
                                     .GetType()
                                     .map_err(|e| CoreError::Provider(e.to_string()))?;
@@ -740,7 +755,12 @@ mod imp {
                                     }
                                     break;
                                 }
-                                std::thread::sleep(std::time::Duration::from_millis(1));
+                                if spin_polls < 4 {
+                                    spin_polls += 1;
+                                    std::hint::spin_loop();
+                                } else {
+                                    self.timer.wait_for(std::time::Duration::from_millis(1));
+                                }
                             }
                         }
                     }

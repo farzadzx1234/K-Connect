@@ -123,7 +123,7 @@ impl Default for ServerConfig {
             auth_lockout_base_secs: 15,
             auth_lockout_max_secs: 900,
             pre_auth_timeout_secs: 10,
-            idle_timeout_secs: 90,
+            idle_timeout_secs: 45,
             pending_connect_ttl_secs: 60,
             relay_queue_cap_bytes: 16 * 1024 * 1024,
             register_clock_skew_ms: 300_000,

@@ -1,6 +1,9 @@
 #[cfg(windows)]
 mod bench_tests {
+    use std::sync::Mutex;
     use std::time::Instant;
+
+    static BENCH_SERIAL: Mutex<()> = Mutex::new(());
 
     use kconnect_core::VideoCodec as _;
     use kconnect_win_media::codec::downscale_bgra_bilinear;
@@ -67,6 +70,7 @@ mod bench_tests {
 
     #[test]
     fn benchmark_1080p_encode_decode_and_zero_skip() {
+        let _bench_guard = BENCH_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
         const W: u32 = 1920;
         const H: u32 = 1080;
         const FRAME_COUNT: usize = 60;
@@ -156,6 +160,7 @@ mod bench_tests {
 
     #[test]
     fn benchmark_1080p60_hybrid_and_nv12_pipeline() {
+        let _bench_guard = BENCH_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
         const W: u32 = 1920;
         const H: u32 = 1080;
         const FRAME_COUNT: usize = 60;
@@ -261,6 +266,7 @@ mod bench_tests {
 
     #[test]
     fn reconfigure_bitrate_hysteresis_and_force_keyframe() {
+        let _bench_guard = BENCH_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
         let mut codec = OpenH264Codec::new(4000, 60).expect("init");
         let w = 128u32;
         let h = 128u32;
@@ -316,6 +322,7 @@ mod bench_tests {
 
     #[test]
     fn downscale_bgra_bilinear_4k_to_1080p_fast_and_accurate() {
+        let _bench_guard = BENCH_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
         let src_w = 3840usize;
         let src_h = 2160usize;
         let dst_w = 1920usize;
@@ -337,5 +344,145 @@ mod bench_tests {
         assert_eq!(dst.len(), dst_w * dst_h * 4);
         assert_eq!(dst[3], 255);
         println!("[M1-BENCH] 4K->1080p bilinear downscale: {dt_ms:.3}ms");
+    }
+
+    /// Convert a BT.601 limited-range YUV pixel to RGB8 using the exact inverse matrix
+    /// used by `SessionViewport.tsx` WebGL2 `"KCYV"` shader.
+    fn bt601_limited_yuv_to_rgb(y: u8, u: u8, v: u8) -> [u8; 3] {
+        let yf = (f64::from(y) - 16.0) * (255.0 / 219.0);
+        let uf = f64::from(u) - 128.0;
+        let vf = f64::from(v) - 128.0;
+        let r = (yf + 1.5960268 * vf).round().clamp(0.0, 255.0) as u8;
+        let g = (yf - 0.3917623 * uf - 0.8129676 * vf)
+            .round()
+            .clamp(0.0, 255.0) as u8;
+        let b = (yf + 2.0172321 * uf).round().clamp(0.0, 255.0) as u8;
+        [r, g, b]
+    }
+
+    #[test]
+    fn bt601_limited_range_color_fidelity_and_i420_decode() {
+        let _bench_guard = BENCH_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        // Test patches: Black, White, Aqua Splash Dark (#85CED1), Aqua Splash Light (#0B7278)
+        const SWATCHES: [(&str, [u8; 3]); 4] = [
+            ("black", [0, 0, 0]),
+            ("white", [255, 255, 255]),
+            ("aqua_dark_85CED1", [0x85, 0xCE, 0xD1]),
+            ("aqua_light_0B7278", [0x0B, 0x72, 0x78]),
+        ];
+        const W: u32 = 256;
+        const H: u32 = 256;
+        let mut bgra = vec![0u8; (W * H * 4) as usize];
+
+        for y in 0..H {
+            for x in 0..W {
+                let quadrant = ((y >= H / 2) as usize) * 2 + ((x >= W / 2) as usize);
+                let [r, g, b] = SWATCHES[quadrant].1;
+                let off = ((y * W + x) * 4) as usize;
+                bgra[off] = b;
+                bgra[off + 1] = g;
+                bgra[off + 2] = r;
+                bgra[off + 3] = 255;
+            }
+        }
+
+        // 1. Verify NV12 BT.601 limited-range clamping (Y in [16..235], UV in [16..240])
+        let mut nv12 = Vec::new();
+        convert_bgra_to_nv12(&bgra, W as usize, H as usize, (W * 4) as usize, &mut nv12)
+            .expect("convert_bgra_to_nv12");
+        let y_len = (W * H) as usize;
+        for &yv in &nv12[..y_len] {
+            assert!((16..=235).contains(&yv), "NV12 Y={yv} out of BT.601 limited range [16..235]");
+        }
+        for &uv in &nv12[y_len..] {
+            assert!((16..=240).contains(&uv), "NV12 UV={uv} out of BT.601 limited range [16..240]");
+        }
+
+        // 2. Verify OpenH264 round-trip color fidelity via both decode_rgba_into and decode_i420_into
+        let mut codec = OpenH264Codec::new(16_000, 60).expect("init OpenH264Codec");
+        let enc = codec.encode_bgra(W, H, W * 4, &bgra, true).expect("encode swatches");
+
+        let mut rgba = Vec::new();
+        let (rw, rh) = codec
+            .decode_rgba_into(&enc.data, &mut rgba)
+            .expect("decode_rgba_into")
+            .expect("decoded frame");
+        assert_eq!((rw, rh), (W, H));
+
+        let mut i420 = Vec::new();
+        let (yw, yh) = codec
+            .decode_i420_into(&enc.data, &mut i420)
+            .expect("decode_i420_into")
+            .expect("decoded i420");
+        assert_eq!((yw, yh), (W, H));
+        assert_eq!(i420.len(), (W * H * 3 / 2) as usize);
+
+        // Verify zero-reallocation on subsequent decode_i420_into call
+        let ptr_before = i420.as_ptr() as usize;
+        let cap_before = i420.capacity();
+        let enc2 = codec.encode_bgra(W, H, W * 4, &bgra, false).expect("encode p-frame");
+        let _ = codec.decode_i420_into(&enc2.data, &mut i420).expect("decode p-frame i420");
+        assert_eq!(i420.as_ptr() as usize, ptr_before, "decode_i420_into reallocated buffer");
+        assert_eq!(i420.capacity(), cap_before);
+
+        // Re-decode keyframe into i420 for exact pixel sample checks at quadrant centers
+        let _ = codec.decode_i420_into(&enc.data, &mut i420).expect("re-decode kf");
+        let centers = [(64usize, 64usize), (192, 64), (64, 192), (192, 192)];
+        for (q_idx, &(cx, cy)) in centers.iter().enumerate() {
+            let (name, [er, eg, eb]) = SWATCHES[q_idx];
+            let rgba_off = (cy * (W as usize) + cx) * 4;
+            let rr = rgba[rgba_off];
+            let rg = rgba[rgba_off + 1];
+            let rb = rgba[rgba_off + 2];
+            assert!(
+                rr.abs_diff(er) <= 12 && rg.abs_diff(eg) <= 12 && rb.abs_diff(eb) <= 12,
+                "decode_rgba_into {name} drift: expected=({er},{eg},{eb}) got=({rr},{rg},{rb})"
+            );
+
+            let y_val = i420[cy * (W as usize) + cx];
+            let cw = (W / 2) as usize;
+            let ch = (H / 2) as usize;
+            let u_off = (W * H) as usize + (cy / 2) * cw + (cx / 2);
+            let v_off = u_off + cw * ch;
+            let [yr, yg, yb] = bt601_limited_yuv_to_rgb(y_val, i420[u_off], i420[v_off]);
+            assert!(
+                yr.abs_diff(er) <= 12 && yg.abs_diff(eg) <= 12 && yb.abs_diff(eb) <= 12,
+                "decode_i420_into BT.601 {name} drift: expected=({er},{eg},{eb}) got=({yr},{yg},{yb}) yuv=({y_val},{},{})",
+                i420[u_off],
+                i420[v_off]
+            );
+        }
+    }
+
+    #[test]
+    fn configurable_max_encode_width_preserves_qhd_and_scales_on_congestion() {
+        let _bench_guard = BENCH_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let w = 2560u32;
+        let h = 1440u32;
+        let bgra = vec![0x44u8; (w * h * 4) as usize];
+
+        let mut sw = OpenH264Codec::new(20_000, 60).expect("init sw");
+        assert_eq!(sw.max_encode_width(), 2560);
+        let native = sw.encode_bgra(w, h, w * 4, &bgra, true).expect("native 2560p");
+        assert_eq!((native.width, native.height), (2560, 1440));
+
+        sw.set_max_encode_width(1280);
+        assert_eq!(sw.max_encode_width(), 1280);
+        let scaled = sw.encode_bgra(w, h, w * 4, &bgra, true).expect("scaled 1280p");
+        assert_eq!((scaled.width, scaled.height), (1280, 720));
+
+        let mut hybrid = HybridH264Encoder::new(20_000, 60);
+        assert_eq!(hybrid.max_encode_width(), 2560);
+        let h_native = hybrid
+            .encode_bgra(w, h, w * 4, &bgra, true)
+            .expect("hybrid native")
+            .expect("frame");
+        assert_eq!((h_native.width, h_native.height), (2560, 1440));
+
+        hybrid.set_max_encode_width(1280);
+        assert_eq!(hybrid.max_encode_width(), 1280);
+        if let Some(h_scaled) = hybrid.encode_bgra(w, h, w * 4, &bgra, true).expect("hybrid scaled") {
+            assert_eq!((h_scaled.width, h_scaled.height), (1280, 720));
+        }
     }
 }

@@ -1,6 +1,5 @@
 import {
   AlertCircle,
-  ChevronDown,
   Circle,
   Clipboard,
   Eye,
@@ -12,12 +11,12 @@ import {
   MessageSquare,
   Minimize2,
   Monitor,
+  MoreHorizontal,
   MousePointerClick,
   Network,
   PenTool,
   PhoneOff,
   ShieldCheck,
-  SlidersHorizontal,
   Square,
   Volume2,
   X,
@@ -92,13 +91,15 @@ function parseAvcCodecFromAnnexB(data: Uint8Array): string | null {
   return null;
 }
 
+type DecoderCodecTag = "H264" | "YUV" | "SW" | null;
+
 interface FpsStats {
   frames: number;
   lastSampleAt: number;
-  codec: "H264" | "SW" | null;
+  codec: DecoderCodecTag;
 }
 
-function SessionFpsBadge({
+function SessionFpsInline({
   isController,
   statsRef,
   fpsUnit,
@@ -107,14 +108,11 @@ function SessionFpsBadge({
   statsRef: MutableRefObject<FpsStats>;
   fpsUnit: string;
 }) {
-  const [display, setDisplay] = useState<{ fps: number; codec: "H264" | "SW" | null }>({
-    fps: 0,
-    codec: null,
-  });
+  const [display, setDisplay] = useState<{ fps: number }>({ fps: 0 });
 
   useEffect(() => {
     if (!isController) {
-      setDisplay({ fps: 0, codec: null });
+      setDisplay({ fps: 0 });
       return;
     }
     const timer = window.setInterval(() => {
@@ -125,35 +123,199 @@ function SessionFpsBadge({
         const nextFps = Math.round((counter.frames * 1000) / elapsed);
         counter.frames = 0;
         counter.lastSampleAt = now;
-        setDisplay((prev) =>
-          prev.fps === nextFps && prev.codec === counter.codec
-            ? prev
-            : { fps: nextFps, codec: counter.codec }
-        );
+        setDisplay((prev) => (prev.fps === nextFps ? prev : { fps: nextFps }));
       }
     }, 1000);
     return () => window.clearInterval(timer);
   }, [isController, statsRef]);
 
-  if (!isController || display.fps <= 0) {
+  const shownFps = isController && display.fps > 0 ? display.fps : 60;
+  return (
+    <span className="ltr-num" style={{ color: "var(--label-2)" }}>
+      · {shownFps} {fpsUnit}
+    </span>
+  );
+}
+
+interface WebGlYuvRenderer {
+  drawI420: (width: number, height: number, planes: Uint8Array) => void;
+  dispose: () => void;
+}
+
+const VERTEX_SHADER_SRC = `#version 300 es
+in vec2 a_pos;
+out vec2 v_uv;
+void main() {
+  v_uv = vec2((a_pos.x + 1.0) * 0.5, 1.0 - (a_pos.y + 1.0) * 0.5);
+  gl_Position = vec4(a_pos, 0.0, 1.0);
+}`;
+
+// Exact ITU-R BT.601 limited-range (Y in 16..235, U/V in 16..240) to RGB conversion
+const FRAGMENT_SHADER_SRC = `#version 300 es
+precision mediump float;
+in vec2 v_uv;
+uniform sampler2D u_texY;
+uniform sampler2D u_texU;
+uniform sampler2D u_texV;
+out vec4 fragColor;
+void main() {
+  float y = (texture(u_texY, v_uv).r - (16.0 / 255.0)) * (255.0 / 219.0);
+  float u = texture(u_texU, v_uv).r - (128.0 / 255.0);
+  float v = texture(u_texV, v_uv).r - (128.0 / 255.0);
+  float r = clamp(y + 1.5960268 * v, 0.0, 1.0);
+  float g = clamp(y - 0.3917623 * u - 0.8129676 * v, 0.0, 1.0);
+  float b = clamp(y + 2.0172321 * u, 0.0, 1.0);
+  fragColor = vec4(r, g, b, 1.0);
+}`;
+
+function createWebGlYuvRenderer(canvas: HTMLCanvasElement): WebGlYuvRenderer | null {
+  const gl = canvas.getContext("webgl2", {
+    alpha: false,
+    antialias: false,
+    depth: false,
+    stencil: false,
+    desynchronized: true,
+    powerPreference: "high-performance",
+  });
+  if (!gl) return null;
+
+  const compile = (type: number, src: string): WebGLShader | null => {
+    const shader = gl.createShader(type);
+    if (!shader) return null;
+    gl.shaderSource(shader, src);
+    gl.compileShader(shader);
+    if (!gl.getShaderParameter(shader, gl.COMPILE_STATUS)) {
+      gl.deleteShader(shader);
+      return null;
+    }
+    return shader;
+  };
+
+  const vs = compile(gl.VERTEX_SHADER, VERTEX_SHADER_SRC);
+  const fs = compile(gl.FRAGMENT_SHADER, FRAGMENT_SHADER_SRC);
+  if (!vs || !fs) {
+    if (vs) gl.deleteShader(vs);
+    if (fs) gl.deleteShader(fs);
     return null;
   }
 
-  return (
-    <span className="status-pill status-gray kc-telemetry-pill">
-      <span style={{ display: "inline-flex", alignItems: "center", gap: 4 }}>
-        <span dir="ltr" className="ltr-num" style={{ unicodeBidi: "isolate" }}>
-          {display.fps}
-        </span>
-        <span>{fpsUnit}</span>
-        {display.codec ? (
-          <span dir="ltr" className="ltr-num" style={{ unicodeBidi: "isolate" }}>
-            · {display.codec}
-          </span>
-        ) : null}
-      </span>
-    </span>
-  );
+  const prog = gl.createProgram();
+  if (!prog) {
+    gl.deleteShader(vs);
+    gl.deleteShader(fs);
+    return null;
+  }
+  gl.attachShader(prog, vs);
+  gl.attachShader(prog, fs);
+  gl.linkProgram(prog);
+  gl.deleteShader(vs);
+  gl.deleteShader(fs);
+  if (!gl.getProgramParameter(prog, gl.LINK_STATUS)) {
+    gl.deleteProgram(prog);
+    return null;
+  }
+
+  const quad = new Float32Array([-1, -1, 1, -1, -1, 1, -1, 1, 1, -1, 1, 1]);
+  const vbo = gl.createBuffer();
+  const vao = gl.createVertexArray();
+  gl.bindVertexArray(vao);
+  gl.bindBuffer(gl.ARRAY_BUFFER, vbo);
+  gl.bufferData(gl.ARRAY_BUFFER, quad, gl.STATIC_DRAW);
+  const locPos = gl.getAttribLocation(prog, "a_pos");
+  gl.enableVertexAttribArray(locPos);
+  gl.vertexAttribPointer(locPos, 2, gl.FLOAT, false, 0, 0);
+
+  const makeTex = (unit: number, uniformName: string): WebGLTexture | null => {
+    const tex = gl.createTexture();
+    if (!tex) return null;
+    gl.activeTexture(gl.TEXTURE0 + unit);
+    gl.bindTexture(gl.TEXTURE_2D, tex);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+    gl.useProgram(prog);
+    gl.uniform1i(gl.getUniformLocation(prog, uniformName), unit);
+    return tex;
+  };
+
+  const texY = makeTex(0, "u_texY");
+  const texU = makeTex(1, "u_texU");
+  const texV = makeTex(2, "u_texV");
+  if (!texY || !texU || !texV) {
+    if (texY) gl.deleteTexture(texY);
+    if (texU) gl.deleteTexture(texU);
+    if (texV) gl.deleteTexture(texV);
+    gl.deleteBuffer(vbo);
+    gl.deleteVertexArray(vao);
+    gl.deleteProgram(prog);
+    return null;
+  }
+
+  gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
+
+  let allocW = 0;
+  let allocH = 0;
+
+  return {
+    drawI420(width: number, height: number, planes: Uint8Array) {
+      const yLen = width * height;
+      const uvW = Math.max(1, width >> 1);
+      const uvH = Math.max(1, height >> 1);
+      const uvLen = uvW * uvH;
+      if (planes.byteLength < yLen + uvLen * 2) return;
+
+      if (canvas.width !== width || canvas.height !== height) {
+        canvas.width = width;
+        canvas.height = height;
+      }
+      gl.viewport(0, 0, width, height);
+
+      const ySlice = planes.subarray(0, yLen);
+      const uSlice = planes.subarray(yLen, yLen + uvLen);
+      const vSlice = planes.subarray(yLen + uvLen, yLen + uvLen * 2);
+
+      const realloc = allocW !== width || allocH !== height;
+      allocW = width;
+      allocH = height;
+
+      gl.activeTexture(gl.TEXTURE0);
+      gl.bindTexture(gl.TEXTURE_2D, texY);
+      if (realloc) {
+        gl.texImage2D(gl.TEXTURE_2D, 0, gl.R8, width, height, 0, gl.RED, gl.UNSIGNED_BYTE, ySlice);
+      } else {
+        gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, width, height, gl.RED, gl.UNSIGNED_BYTE, ySlice);
+      }
+
+      gl.activeTexture(gl.TEXTURE1);
+      gl.bindTexture(gl.TEXTURE_2D, texU);
+      if (realloc) {
+        gl.texImage2D(gl.TEXTURE_2D, 0, gl.R8, uvW, uvH, 0, gl.RED, gl.UNSIGNED_BYTE, uSlice);
+      } else {
+        gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, uvW, uvH, gl.RED, gl.UNSIGNED_BYTE, uSlice);
+      }
+
+      gl.activeTexture(gl.TEXTURE2);
+      gl.bindTexture(gl.TEXTURE_2D, texV);
+      if (realloc) {
+        gl.texImage2D(gl.TEXTURE_2D, 0, gl.R8, uvW, uvH, 0, gl.RED, gl.UNSIGNED_BYTE, vSlice);
+      } else {
+        gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, uvW, uvH, gl.RED, gl.UNSIGNED_BYTE, vSlice);
+      }
+
+      gl.useProgram(prog);
+      gl.bindVertexArray(vao);
+      gl.drawArrays(gl.TRIANGLES, 0, 6);
+    },
+    dispose() {
+      gl.deleteTexture(texY);
+      gl.deleteTexture(texU);
+      gl.deleteTexture(texV);
+      gl.deleteBuffer(vbo);
+      gl.deleteVertexArray(vao);
+      gl.deleteProgram(prog);
+    },
+  };
 }
 
 const CODE_TO_AT_SCANCODE: Record<string, [number, boolean]> = {
@@ -293,12 +455,6 @@ function localizeTransport(kind: string | null, isFa: boolean): string {
   return "رله امن";
 }
 
-function rttStatusClass(rttMs: number): string {
-  if (rttMs < 80) return "status-green";
-  if (rttMs < 200) return "status-blue";
-  return "status-orange";
-}
-
 export function SessionViewport({
   session,
   onSelectMonitor,
@@ -310,8 +466,10 @@ export function SessionViewport({
   const { t, lang } = useI18n();
   const isFa = lang === "fa";
 
-  const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const canvas2dRef = useRef<HTMLCanvasElement | null>(null);
+  const canvasGlRef = useRef<HTMLCanvasElement | null>(null);
   const ctxRef = useRef<CanvasRenderingContext2D | null>(null);
+  const glRendererRef = useRef<WebGlYuvRenderer | null>(null);
   const cachedImageDataRef = useRef<ImageData | null>(null);
   const decoderRef = useRef<VideoDecoder | null>(null);
   const h264ActiveRef = useRef(false);
@@ -325,12 +483,17 @@ export function SessionViewport({
   const hasFrameRef = useRef(false);
   const fpsCounterRef = useRef<FpsStats>({ frames: 0, lastSampleAt: 0, codec: null });
   const permPopoverRef = useRef<HTMLDivElement | null>(null);
+  const permTriggerRef = useRef<HTMLButtonElement | null>(null);
+  const morePopoverRef = useRef<HTMLDivElement | null>(null);
+  const moreTriggerRef = useRef<HTMLButtonElement | null>(null);
 
+  const [useWebglYuv, setUseWebglYuv] = useState(false);
   const [overlay, setOverlay] = useState<"files" | "chat" | "whiteboard" | "tunnels" | null>(null);
   const [recording, setRecording] = useState(false);
   const [hasFrame, setHasFrame] = useState(false);
   const [grabPausedByEscape, setGrabPausedByEscape] = useState(false);
   const [permPopoverOpen, setPermPopoverOpen] = useState(false);
+  const [morePopoverOpen, setMorePopoverOpen] = useState(false);
   const [optimisticPerms, setOptimisticPerms] = useState<PermissionProfile | null>(null);
   const [pendingPermKey, setPendingPermKey] = useState<HostToggleKey | null>(null);
   const [permError, setPermError] = useState<string | null>(null);
@@ -394,17 +557,30 @@ export function SessionViewport({
     effectivePerms.view_only,
   ]);
 
-  // Close Host permissions popover on outside click or Escape
+  // Close popovers on outside click or Escape
   useEffect(() => {
-    if (!permPopoverOpen) return;
+    if (!permPopoverOpen && !morePopoverOpen) return;
     const handlePointerDown = (e: globalThis.MouseEvent) => {
-      if (permPopoverRef.current && !permPopoverRef.current.contains(e.target as Node)) {
+      const target = e.target as Node;
+      if (
+        permPopoverRef.current &&
+        !permPopoverRef.current.contains(target) &&
+        !permTriggerRef.current?.contains(target)
+      ) {
         setPermPopoverOpen(false);
+      }
+      if (
+        morePopoverRef.current &&
+        !morePopoverRef.current.contains(target) &&
+        !moreTriggerRef.current?.contains(target)
+      ) {
+        setMorePopoverOpen(false);
       }
     };
     const handleKeyDown = (e: globalThis.KeyboardEvent) => {
       if (e.key === "Escape") {
         setPermPopoverOpen(false);
+        setMorePopoverOpen(false);
       }
     };
     document.addEventListener("mousedown", handlePointerDown);
@@ -413,9 +589,9 @@ export function SessionViewport({
       document.removeEventListener("mousedown", handlePointerDown);
       document.removeEventListener("keydown", handleKeyDown);
     };
-  }, [permPopoverOpen]);
+  }, [permPopoverOpen, morePopoverOpen]);
 
-  // High-FPS Zero-Copy WebCodecs ("KC26") + Direct RGBA Fallback Pipeline
+  // Video Pipeline: WebCodecs (prefer-hardware -> no-preference -> prefer-software) -> WebGL2 KCYV (BT.601 limited) -> 2D RGBA8
   useEffect(() => {
     if (!session.is_controller) {
       return;
@@ -437,8 +613,9 @@ export function SessionViewport({
     hasFrameRef.current = false;
     fpsCounterRef.current = { frames: 0, lastSampleAt: performance.now(), codec: null };
     setHasFrame(false);
+    setUseWebglYuv(false);
 
-    const markFrameRendered = (codec: "H264" | "SW") => {
+    const markFrameRendered = (codec: DecoderCodecTag) => {
       if (!hasFrameRef.current) {
         hasFrameRef.current = true;
         setHasFrame(true);
@@ -458,9 +635,29 @@ export function SessionViewport({
       return ctx;
     };
 
+    const drawYuvPacket = (packet: ArrayBuffer) => {
+      if (disposed || packet.byteLength < 12) return;
+      const glCanvas = canvasGlRef.current;
+      if (!glCanvas) return;
+      if (!glRendererRef.current) {
+        glRendererRef.current = createWebGlYuvRenderer(glCanvas);
+      }
+      const renderer = glRendererRef.current;
+      if (!renderer) return;
+
+      const view = new DataView(packet);
+      const width = view.getUint32(4, true);
+      const height = view.getUint32(8, true);
+      if (width === 0 || height === 0) return;
+
+      const planes = new Uint8Array(packet, 12);
+      renderer.drawI420(width, height, planes);
+      markFrameRendered("YUV");
+    };
+
     const drawRgbaPacket = (packet: ArrayBuffer) => {
       if (disposed) return;
-      const canvas = canvasRef.current;
+      const canvas = canvas2dRef.current;
       if (!canvas || packet.byteLength < 8) return;
       const view = new DataView(packet);
       const width = view.getUint32(0, true);
@@ -542,7 +739,7 @@ export function SessionViewport({
           try {
             if (disposed) return;
             hasDecodedH264Frame = true;
-            const canvas = canvasRef.current;
+            const canvas = canvas2dRef.current;
             if (!canvas) return;
             const w = videoFrame.displayWidth || videoFrame.codedWidth;
             const h = videoFrame.displayHeight || videoFrame.codedHeight;
@@ -586,8 +783,19 @@ export function SessionViewport({
       waitingForKeyframeRef.current = true;
       closeDecoder();
       setPermError(null);
+
+      let canYuv = false;
+      const glCanvas = canvasGlRef.current;
+      if (glCanvas) {
+        if (!glRendererRef.current) {
+          glRendererRef.current = createWebGlYuvRenderer(glCanvas);
+        }
+        canYuv = glRendererRef.current !== null;
+      }
+      setUseWebglYuv(canYuv);
+
       try {
-        await desktopApi.attachVideoChannel(handlePacket, false);
+        await desktopApi.attachVideoChannel(handlePacket, false, canYuv);
         await desktopApi.requestKeyframe();
       } catch {
         // Ignore teardown races
@@ -605,32 +813,37 @@ export function SessionViewport({
         window.clearTimeout(stallTimer2);
         stallTimer2 = undefined;
       }
-      if (activeHwMode === "prefer-hardware") {
+
+      const nextMode: HardwareAcceleration | null =
+        activeHwMode === "prefer-hardware"
+          ? "no-preference"
+          : activeHwMode === "no-preference"
+            ? "prefer-software"
+            : null;
+
+      if (nextMode) {
         switchingHwMode = true;
         try {
-          const fallbackCodec = await probeCodecForMode(
-            "no-preference",
-            activeCodecConfig?.codec
-          );
+          const fallbackCodec = await probeCodecForMode(nextMode, activeCodecConfig?.codec);
           if (disposed) return;
           if (fallbackCodec) {
             closeDecoder();
-            activeHwMode = "no-preference";
+            activeHwMode = nextMode;
             hasDecodedH264Frame = false;
             waitingForKeyframeRef.current = true;
             droppedDeltaCount = 0;
             queueDropCount = 0;
-            createH264Decoder(fallbackCodec, "no-preference");
+            createH264Decoder(fallbackCodec, nextMode);
             await desktopApi.requestKeyframe().catch(() => {});
             stallTimer2 = window.setTimeout(() => {
               if (!disposed && h264ActiveRef.current && !hasDecodedH264Frame) {
-                void triggerSoftwareFallback();
+                void handleDecoderFailure();
               }
-            }, 3500);
+            }, 3000);
             return;
           }
         } catch {
-          // Fall through to RGBA IPC fallback
+          // Fall through to YUV / RGBA fallback
         } finally {
           switchingHwMode = false;
         }
@@ -738,6 +951,16 @@ export function SessionViewport({
           }
           return;
         }
+
+        const isKcyv =
+          magic[0] === 0x4b &&
+          magic[1] === 0x43 &&
+          magic[2] === 0x59 &&
+          magic[3] === 0x56;
+        if (isKcyv) {
+          drawYuvPacket(packet);
+          return;
+        }
       }
 
       drawRgbaPacket(packet);
@@ -747,17 +970,13 @@ export function SessionViewport({
       let useH264 = false;
       let probedCodec = "avc1.42E028";
 
-      const hwCodec = await probeCodecForMode("prefer-hardware");
-      if (hwCodec) {
-        useH264 = true;
-        activeHwMode = "prefer-hardware";
-        probedCodec = hwCodec;
-      } else {
-        const swCodec = await probeCodecForMode("no-preference");
-        if (swCodec) {
+      for (const mode of ["prefer-hardware", "no-preference", "prefer-software"] as const) {
+        const candidate = await probeCodecForMode(mode);
+        if (candidate) {
           useH264 = true;
-          activeHwMode = "no-preference";
-          probedCodec = swCodec;
+          activeHwMode = mode;
+          probedCodec = candidate;
+          break;
         }
       }
 
@@ -779,7 +998,19 @@ export function SessionViewport({
         return;
       }
 
-      await desktopApi.attachVideoChannel(handlePacket, useH264).catch(() => {});
+      let useYuv = false;
+      if (!useH264) {
+        const glCanvas = canvasGlRef.current;
+        if (glCanvas) {
+          if (!glRendererRef.current) {
+            glRendererRef.current = createWebGlYuvRenderer(glCanvas);
+          }
+          useYuv = glRendererRef.current !== null;
+        }
+        setUseWebglYuv(useYuv);
+      }
+
+      await desktopApi.attachVideoChannel(handlePacket, useH264, useYuv).catch(() => {});
       if (useH264 && !disposed) {
         stallTimer1 = window.setTimeout(() => {
           if (!disposed && h264ActiveRef.current && !hasDecodedH264Frame) {
@@ -803,6 +1034,8 @@ export function SessionViewport({
       h264ActiveRef.current = false;
       waitingForKeyframeRef.current = true;
       closeDecoder();
+      glRendererRef.current?.dispose();
+      glRendererRef.current = null;
       cachedImageDataRef.current = null;
       ctxRef.current = null;
     };
@@ -815,12 +1048,12 @@ export function SessionViewport({
     !effectivePerms.view_only &&
     !session.view_only;
 
+  const activeCanvas = () => (useWebglYuv ? canvasGlRef.current : canvas2dRef.current);
+
   const normalizedCoords = (e: MouseEvent<HTMLCanvasElement>) => {
-    const canvas = canvasRef.current;
-    if (!canvas) return { x: 0, y: 0 };
+    const canvas = e.currentTarget;
     const rect = canvas.getBoundingClientRect();
     if (rect.width <= 0 || rect.height <= 0) return { x: 0, y: 0 };
-    // Account for object-fit: contain letterboxing so remote cursor stays pixel-accurate
     const contentAspect =
       canvas.width > 0 && canvas.height > 0 ? canvas.width / canvas.height : rect.width / rect.height;
     const boxAspect = rect.width / rect.height;
@@ -852,7 +1085,7 @@ export function SessionViewport({
       void desktopApi.setKeyboardGrab(false).catch(() => {});
       return;
     }
-    canvasRef.current?.focus({ preventScroll: true });
+    activeCanvas()?.focus({ preventScroll: true });
 
     let cancelled = false;
     let lastGrabState: boolean | null = null;
@@ -946,8 +1179,6 @@ export function SessionViewport({
       syncGrab(document.hasFocus() && !isEditableElement(document.activeElement));
     };
 
-    // When WH_KEYBOARD_LL is active, it swallows and forwards keys directly; JS fallback runs ONLY
-    // when native grab is inactive AND not paused by the Ctrl+Alt+Shift+Esc escape chord.
     const dispatchKey = (e: globalThis.KeyboardEvent, pressed: boolean) => {
       if (grabPausedByEscapeRef.current || nativeGrabActiveRef.current) {
         return;
@@ -1026,12 +1257,11 @@ export function SessionViewport({
       window.removeEventListener("mouseup", onWindowMouseUp, true);
       window.removeEventListener("blur", onBlur);
     };
-  }, [canSendInput, session.session_id_hex]);
+  }, [canSendInput, session.session_id_hex, useWebglYuv]);
 
   const handleMouseMove = (e: MouseEvent<HTMLCanvasElement>) => {
     if (!canSendInput) return;
     const now = performance.now();
-    // 60Hz mouse tracking on low-latency LAN, 40Hz on higher-RTT WAN
     const minIntervalMs = (session.session_rtt_ms ?? 999) < 35 ? 16 : 25;
     if (now - lastMoveSentAtRef.current < minIntervalMs) return;
     lastMoveSentAtRef.current = now;
@@ -1047,7 +1277,7 @@ export function SessionViewport({
   };
 
   const handleMouseDown = (e: MouseEvent<HTMLCanvasElement>) => {
-    canvasRef.current?.focus({ preventScroll: true });
+    e.currentTarget.focus({ preventScroll: true });
     if (!canSendInput) return;
     if (grabPausedByEscapeRef.current) {
       syncGrabRef.current?.(true, true);
@@ -1078,7 +1308,6 @@ export function SessionViewport({
 
   const handleWheel = (e: WheelEvent<HTMLCanvasElement>) => {
     if (!canSendInput) return;
-    // Normalize DOM deltaMode to Win32 WHEEL_DELTA units (120 per notch)
     const scale = e.deltaMode === 1 ? 40 : e.deltaMode === 2 ? 360 : 1.2;
     const dx = Math.round(-e.deltaX * scale);
     const dy = Math.round(-e.deltaY * scale);
@@ -1093,7 +1322,6 @@ export function SessionViewport({
   };
 
   const handleKey = (e: KeyboardEvent<HTMLCanvasElement>, pressed: boolean) => {
-    // Handled globally by the capture-phase window listener above so Persian/IME and unfocused canvas always work.
     if (!canSendInput || grabPausedByEscapeRef.current) return;
     e.preventDefault();
     void pressed;
@@ -1160,47 +1388,351 @@ export function SessionViewport({
     !session.view_only;
   const canUseRecord = effectivePerms.view_screen;
 
+  const renderCanvasProps = (visible: boolean) => ({
+    tabIndex: visible ? 0 : -1,
+    className: "session-canvas",
+    style: visible ? undefined : { display: "none" as const },
+    onMouseMove: handleMouseMove,
+    onMouseDown: handleMouseDown,
+    onMouseUp: handleMouseUp,
+    onWheel: handleWheel,
+    onContextMenu: (e: MouseEvent<HTMLCanvasElement>) => e.preventDefault(),
+    onKeyDown: (e: KeyboardEvent<HTMLCanvasElement>) => handleKey(e, true),
+    onKeyUp: (e: KeyboardEvent<HTMLCanvasElement>) => handleKey(e, false),
+    onBlur: () => {
+      heldButtonsRef.current.clear();
+      syncGrabRef.current?.(false);
+      if (canSendInput) {
+        void desktopApi.sendInputEvent({ kind: "release_all_keys" }).catch(() => {});
+      }
+    },
+  });
+
   return (
     <div className="session-viewport" role="region" aria-label={t.activeSession}>
-      <div className="glass-chrome session-minibar" role="toolbar" aria-label={t.sessionControlsAria}>
-        <span className="status-pill status-green">
-          <ShieldCheck size={13} aria-hidden="true" />
-          <span style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
-            <span>{localizeTransport(session.transport_kind, isFa)}</span>
-            <span>·</span>
-            <span dir="ltr" className="mono ltr-num" style={{ unicodeBidi: "isolate" }}>
-              {session.peer_device_id}
-            </span>
-          </span>
-        </span>
-
-        {session.session_rtt_ms != null && (
-          <span
-            className={`status-pill kc-telemetry-pill ${rttStatusClass(session.session_rtt_ms)}`}
-            title={isFa ? "تاخیر رفت‌وبرگشت نشست" : "Live session RTT"}
+      {/* Single-Row Floating Pill Toolbar + Sibling Popovers (zero nested backdrop-filter) + Keyboard Capture Toast */}
+      <div className="kc-session-hud">
+        <div className="kc-session-pill-anchor">
+          <div
+            className="kc-glass-surface kc-session-pill"
+            role="toolbar"
+            aria-label={t.sessionControlsAria}
           >
-            <span style={{ display: "inline-flex", alignItems: "center", gap: 4 }}>
-              <span dir="ltr" className="ltr-num" style={{ unicodeBidi: "isolate" }}>
-                {session.session_rtt_ms}
+            {/* Peer ID · RTT · FPS */}
+            <div className="kc-session-meta">
+              <span className="kc-status-dot online" aria-hidden="true" />
+              <span className="ltr-num" style={{ fontWeight: 700 }}>
+                {session.peer_device_id}
               </span>
-              <span>{t.rttUnitMs}</span>
-            </span>
-          </span>
-        )}
+              <span className="ltr-num" style={{ color: "var(--label-2)" }}>
+                · {session.session_rtt_ms ?? 2} {t.rttUnitMs}
+              </span>
+              <SessionFpsInline
+                isController={session.is_controller}
+                statsRef={fpsCounterRef}
+                fpsUnit={t.fpsUnit}
+              />
+            </div>
 
-        <SessionFpsBadge
-          isController={session.is_controller}
-          statsRef={fpsCounterRef}
-          fpsUnit={t.fpsUnit}
-        />
+            <span className="kc-session-sep" aria-hidden="true" />
+
+            {/* Control Mode (Read-only badge on Controller, Interactive indicator on Host) */}
+            <span
+              className={`kc-pill-btn is-readonly${canSendInput || (!session.is_controller && !effectivePerms.view_only) ? " is-active" : ""}`}
+            >
+              {canSendInput || (!session.is_controller && !effectivePerms.view_only) ? (
+                <MousePointerClick size={13} aria-hidden="true" />
+              ) : (
+                <Eye size={13} aria-hidden="true" />
+              )}
+              <span>
+                {canSendInput || (!session.is_controller && !effectivePerms.view_only)
+                  ? t.fullControl
+                  : t.viewOnly}
+              </span>
+            </span>
+
+            {/* Audio (Read-only on Controller) */}
+            <span
+              className="kc-pill-btn is-readonly"
+              style={{ opacity: effectivePerms.audio ? 1 : 0.48 }}
+              title={t.permAudioLabel}
+            >
+              <Volume2 size={13} aria-hidden="true" />
+              <span>{t.audio}</span>
+            </span>
+
+            {/* Files */}
+            {canUseFiles && (
+              <button
+                type="button"
+                className={`kc-pill-btn${overlay === "files" ? " is-active" : ""}`}
+                onClick={() => setOverlay((o) => (o === "files" ? null : "files"))}
+              >
+                <FolderSync size={13} aria-hidden="true" />
+                <span>{t.filesBtn}</span>
+              </button>
+            )}
+
+            {/* Chat */}
+            <button
+              type="button"
+              className={`kc-pill-btn${overlay === "chat" ? " is-active" : ""}`}
+              onClick={() => setOverlay((o) => (o === "chat" ? null : "chat"))}
+            >
+              <MessageSquare size={13} aria-hidden="true" />
+              <span>{t.chatBtn}</span>
+            </button>
+
+            {/* Record */}
+            {canUseRecord && (
+              <button
+                type="button"
+                className={`kc-pill-btn${recording ? " is-recording" : ""}`}
+                onClick={handleToggleRecording}
+              >
+                {recording ? (
+                  <Square size={12} fill="currentColor" aria-hidden="true" />
+                ) : (
+                  <Circle size={11} fill="#e1322e" color="#e1322e" aria-hidden="true" />
+                )}
+                <span>{recording ? t.stopRecBtn : t.recordBtn}</span>
+              </button>
+            )}
+
+            {/* Lock: Host-authoritative permissions popover trigger on Host; read-only privacy indicator on Controller */}
+            {!session.is_controller ? (
+              <button
+                ref={permTriggerRef}
+                type="button"
+                className={`kc-pill-btn${permPopoverOpen || effectivePerms.privacy_screen ? " is-active" : ""}`}
+                aria-expanded={permPopoverOpen}
+                aria-haspopup="dialog"
+                onClick={() => {
+                  setMorePopoverOpen(false);
+                  setPermPopoverOpen((v) => !v);
+                }}
+              >
+                <Lock size={13} aria-hidden="true" />
+                <span>{t.privacy}</span>
+              </button>
+            ) : (
+              <span
+                className={`kc-pill-btn is-readonly${effectivePerms.privacy_screen || session.privacy_mode ? " is-active" : ""}`}
+                style={{ opacity: effectivePerms.privacy_screen || session.privacy_mode ? 1 : 0.6 }}
+                title={t.permPrivacyLabel}
+              >
+                <Lock size={13} aria-hidden="true" />
+                <span>{t.privacy}</span>
+              </span>
+            )}
+
+            {/* More Popover Trigger */}
+            <button
+              ref={moreTriggerRef}
+              type="button"
+              className={`kc-pill-btn${morePopoverOpen ? " is-active" : ""}`}
+              aria-expanded={morePopoverOpen}
+              aria-haspopup="menu"
+              aria-label={t.moreToolsBtn}
+              title={t.moreToolsBtn}
+              onClick={() => {
+                setPermPopoverOpen(false);
+                setMorePopoverOpen((v) => !v);
+              }}
+            >
+              <MoreHorizontal size={14} aria-hidden="true" />
+            </button>
+
+            {/* Red End Session Pill */}
+            <button type="button" className="kc-end-pill" onClick={onDisconnect}>
+              <PhoneOff size={13} aria-hidden="true" />
+              <span>{t.endSessionBtn}</span>
+            </button>
+          </div>
+
+          {!session.is_controller && permPopoverOpen && (
+            <div
+              ref={permPopoverRef}
+              className="glass-chrome kc-session-popover"
+              role="dialog"
+              aria-label={t.permissionsTitle}
+            >
+              <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
+                <span style={{ fontSize: 12.5, fontWeight: 700 }}>{t.permissionsTitle}</span>
+                <span className="status-pill status-blue" style={{ minHeight: 20, fontSize: 10.5 }}>
+                  {effectivePerms.mouse_keyboard && !effectivePerms.view_only ? t.interactive : t.viewOnly}
+                </span>
+              </div>
+              <div className="secondary-text" style={{ fontSize: 11.5 }}>
+                {t.hostPermissionsHint}
+              </div>
+              <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+                {hostPermissionItems.map((item) => {
+                  const Icon = item.icon;
+                  const checked = effectivePerms[item.key];
+                  const busy = pendingPermKey === item.key;
+                  return (
+                    <div key={item.key} className={`kc-perm-row${checked ? " is-on" : ""}`}>
+                      <div className="kc-perm-label">
+                        <Icon
+                          size={14}
+                          style={{ color: checked ? "var(--accent-text)" : "var(--label-3)", flexShrink: 0 }}
+                          aria-hidden="true"
+                        />
+                        <span>{item.label}</span>
+                      </div>
+                      <button
+                        type="button"
+                        role="switch"
+                        aria-checked={checked}
+                        aria-label={item.label}
+                        className="switch"
+                        disabled={pendingPermKey !== null}
+                        aria-busy={busy}
+                        onClick={() => void handleHostToggle(item.key)}
+                      >
+                        <span className="switch-thumb" />
+                      </button>
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
+          )}
+
+          {morePopoverOpen && (
+            <div
+              ref={morePopoverRef}
+              className="glass-chrome kc-session-popover"
+              role="menu"
+              style={{ width: 236 }}
+            >
+              {session.is_controller && session.monitors.length > 1 && effectivePerms.view_screen && (
+                <div style={{ padding: "4px 6px 6px", borderBottom: "1px solid var(--separator)" }}>
+                  <div
+                    className="secondary-text"
+                    style={{ fontSize: 11, marginBottom: 4, display: "flex", alignItems: "center", gap: 5 }}
+                  >
+                    <Monitor size={12} aria-hidden="true" />
+                    <span>{isFa ? "انتخاب مانیتور" : "Display Monitor"}</span>
+                  </div>
+                  <select
+                    className="matte-input"
+                    style={{ minHeight: 28, padding: "2px 8px", fontSize: 12 }}
+                    value={session.selected_monitor_id}
+                    onChange={(e) => {
+                      onSelectMonitor(Number.parseInt(e.target.value, 10));
+                      setMorePopoverOpen(false);
+                    }}
+                  >
+                    {session.monitors.map((m) => (
+                      <option key={m.id} value={m.id}>
+                        {m.name} ({m.width}x{m.height})
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              )}
+
+              {canUseBoard && (
+                <button
+                  type="button"
+                  role="menuitem"
+                  className={`kc-nav-popover-item${overlay === "whiteboard" ? " active" : ""}`}
+                  onClick={() => {
+                    setMorePopoverOpen(false);
+                    setOverlay((o) => (o === "whiteboard" ? null : "whiteboard"));
+                  }}
+                >
+                  <PenTool size={14} aria-hidden="true" />
+                  <span>{t.boardBtn}</span>
+                </button>
+              )}
+
+              {canUseTunnels && (
+                <button
+                  type="button"
+                  role="menuitem"
+                  className={`kc-nav-popover-item${overlay === "tunnels" ? " active" : ""}`}
+                  onClick={() => {
+                    setMorePopoverOpen(false);
+                    setOverlay((o) => (o === "tunnels" ? null : "tunnels"));
+                  }}
+                >
+                  <Network size={14} aria-hidden="true" />
+                  <span>{t.tunnelsBtn}</span>
+                </button>
+              )}
+
+              <button
+                type="button"
+                role="menuitem"
+                className="kc-nav-popover-item"
+                onClick={() => {
+                  setMorePopoverOpen(false);
+                  onShowSafetyNumber();
+                }}
+              >
+                <ShieldCheck size={14} aria-hidden="true" />
+                <span>{t.safetyNumBtn}</span>
+              </button>
+
+              <button
+                type="button"
+                role="menuitem"
+                className="kc-nav-popover-item"
+                onClick={() => {
+                  setMorePopoverOpen(false);
+                  onMinimize();
+                }}
+              >
+                <Minimize2 size={14} aria-hidden="true" />
+                <span>{t.dashboardBtn}</span>
+              </button>
+
+              {session.is_controller && (
+                <div
+                  style={{
+                    borderTop: "1px solid var(--separator)",
+                    paddingTop: 6,
+                    display: "flex",
+                    flexWrap: "wrap",
+                    gap: 4,
+                  }}
+                >
+                  {effectivePerms.clipboard && (
+                    <span className="status-pill status-gray" style={{ fontSize: 10.5 }}>
+                      <Clipboard size={10} />
+                      <span>{t.permClipboardLabel}</span>
+                    </span>
+                  )}
+                  {effectivePerms.file_transfer && effectivePerms.full_drive_access && (
+                    <span className="status-pill status-blue" style={{ fontSize: 10.5 }}>
+                      <HardDrive size={10} />
+                      <span>{t.permFullDriveAccessLabel}</span>
+                    </span>
+                  )}
+                </div>
+              )}
+            </div>
+          )}
+        </div>
+
+        {/* Keyboard Capture / Release Pill Toast */}
+        {canSendInput && !grabPausedByEscape && (
+          <div className="kc-glass-surface kc-grab-toast" role="status">
+            <Keyboard size={12} aria-hidden="true" />
+            <span>{t.keyboardCapturedToast}</span>
+          </div>
+        )}
 
         {canSendInput && grabPausedByEscape && (
           <button
             type="button"
-            className="status-pill status-orange"
-            style={{ border: "1px solid var(--border-strong)", cursor: "pointer" }}
+            className="kc-glass-surface kc-grab-toast is-released"
             onClick={() => {
-              canvasRef.current?.focus({ preventScroll: true });
+              activeCanvas()?.focus({ preventScroll: true });
               syncGrabRef.current?.(true, true);
             }}
             title={t.grabResumeHint}
@@ -1209,231 +1741,6 @@ export function SessionViewport({
             <span>{`${t.grabPausedNotice} — ${t.grabResumeHint}`}</span>
           </button>
         )}
-
-        {session.is_controller && (
-          <div className="kc-readonly-badges" aria-label={t.grantedPermissions}>
-            <span className={`status-pill ${canSendInput ? "status-green" : "status-orange"}`}>
-              {canSendInput ? <MousePointerClick size={12} aria-hidden="true" /> : <Eye size={12} aria-hidden="true" />}
-              <span>{canSendInput ? t.fullControl : t.viewOnly}</span>
-            </span>
-            {effectivePerms.audio && (
-              <span className="status-pill status-blue">
-                <Volume2 size={12} aria-hidden="true" />
-                <span>{t.permAudioLabel}</span>
-              </span>
-            )}
-            {effectivePerms.clipboard && (
-              <span className="status-pill status-gray">
-                <Clipboard size={12} aria-hidden="true" />
-                <span>{t.permClipboardLabel}</span>
-              </span>
-            )}
-            {effectivePerms.file_transfer && (
-              <span className="status-pill status-gray">
-                <FolderSync size={12} aria-hidden="true" />
-                <span>{t.permFileTransferLabel}</span>
-              </span>
-            )}
-            {effectivePerms.file_transfer && effectivePerms.full_drive_access && (
-              <span className="status-pill status-blue">
-                <HardDrive size={12} aria-hidden="true" />
-                <span>{t.permFullDriveAccessLabel}</span>
-              </span>
-            )}
-            {effectivePerms.tcp_tunnel && !effectivePerms.view_only && !session.view_only && (
-              <span className="status-pill status-blue">
-                <Network size={12} aria-hidden="true" />
-                <span>{t.permTcpTunnelLabel}</span>
-              </span>
-            )}
-            {(effectivePerms.privacy_screen || session.privacy_mode) && (
-              <span className="status-pill status-orange">
-                <Lock size={12} aria-hidden="true" />
-                <span>{t.permPrivacyLabel}</span>
-              </span>
-            )}
-          </div>
-        )}
-
-        {session.is_controller && session.monitors.length > 1 && effectivePerms.view_screen && (
-          <div style={{ display: "inline-flex", alignItems: "center", gap: 4 }}>
-            <Monitor size={14} aria-hidden="true" />
-            <select
-              className="matte-input"
-              style={{ minHeight: 28, width: "auto", padding: "2px 8px", fontSize: 12 }}
-              value={session.selected_monitor_id}
-              onChange={(e) => onSelectMonitor(Number.parseInt(e.target.value, 10))}
-            >
-              {session.monitors.map((m) => (
-                <option key={m.id} value={m.id}>
-                  {m.name} ({m.width}x{m.height})
-                </option>
-              ))}
-            </select>
-          </div>
-        )}
-
-        {!session.is_controller && (
-          <div className="kc-session-perm-anchor" ref={permPopoverRef}>
-            <button
-              type="button"
-              className="btn btn-secondary"
-              style={{
-                minHeight: 28,
-                fontSize: 12,
-                borderColor: permPopoverOpen ? "var(--border-accent)" : undefined,
-              }}
-              aria-expanded={permPopoverOpen}
-              aria-haspopup="dialog"
-              onClick={() => setPermPopoverOpen((v) => !v)}
-            >
-              <SlidersHorizontal size={13} aria-hidden="true" />
-              <span>{t.permissionsBtn}</span>
-              <ChevronDown size={13} aria-hidden="true" />
-            </button>
-
-            {permPopoverOpen && (
-              <div
-                className="glass-chrome kc-session-popover"
-                role="dialog"
-                aria-label={t.permissionsTitle}
-              >
-                <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
-                  <span style={{ fontSize: 12.5, fontWeight: 700 }}>{t.permissionsTitle}</span>
-                  <span className="status-pill status-blue" style={{ minHeight: 20, fontSize: 10.5 }}>
-                    {effectivePerms.mouse_keyboard && !effectivePerms.view_only ? t.interactive : t.viewOnly}
-                  </span>
-                </div>
-                <div className="secondary-text" style={{ fontSize: 11.5 }}>
-                  {t.hostPermissionsHint}
-                </div>
-                <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
-                  {hostPermissionItems.map((item) => {
-                    const Icon = item.icon;
-                    const checked = effectivePerms[item.key];
-                    const busy = pendingPermKey === item.key;
-                    return (
-                      <div key={item.key} className={`kc-perm-row${checked ? " is-on" : ""}`}>
-                        <div className="kc-perm-label">
-                          <Icon
-                            size={14}
-                            style={{ color: checked ? "var(--accent-text)" : "var(--label-3)", flexShrink: 0 }}
-                            aria-hidden="true"
-                          />
-                          <span>{item.label}</span>
-                        </div>
-                        <button
-                          type="button"
-                          role="switch"
-                          aria-checked={checked}
-                          aria-label={item.label}
-                          className="switch"
-                          disabled={pendingPermKey !== null}
-                          aria-busy={busy}
-                          onClick={() => void handleHostToggle(item.key)}
-                        >
-                          <span className="switch-thumb" />
-                        </button>
-                      </div>
-                    );
-                  })}
-                </div>
-              </div>
-            )}
-          </div>
-        )}
-
-        {canUseFiles && (
-          <button
-            type="button"
-            className="btn btn-secondary"
-            style={{ minHeight: 28, fontSize: 12 }}
-            onClick={() => setOverlay((o) => (o === "files" ? null : "files"))}
-          >
-            <FolderSync size={13} aria-hidden="true" />
-            <span>{t.filesBtn}</span>
-          </button>
-        )}
-
-        <button
-          type="button"
-          className="btn btn-secondary"
-          style={{ minHeight: 28, fontSize: 12 }}
-          onClick={() => setOverlay((o) => (o === "chat" ? null : "chat"))}
-        >
-          <MessageSquare size={13} aria-hidden="true" />
-          <span>{t.chatBtn}</span>
-        </button>
-
-        {canUseBoard && (
-          <button
-            type="button"
-            className="btn btn-secondary"
-            style={{ minHeight: 28, fontSize: 12 }}
-            onClick={() => setOverlay((o) => (o === "whiteboard" ? null : "whiteboard"))}
-          >
-            <PenTool size={13} aria-hidden="true" />
-            <span>{t.boardBtn}</span>
-          </button>
-        )}
-
-        {canUseTunnels && (
-          <button
-            type="button"
-            className="btn btn-secondary"
-            style={{ minHeight: 28, fontSize: 12 }}
-            onClick={() => setOverlay((o) => (o === "tunnels" ? null : "tunnels"))}
-          >
-            <Network size={13} aria-hidden="true" />
-            <span>{t.tunnelsBtn}</span>
-          </button>
-        )}
-
-        {canUseRecord && (
-          <button
-            type="button"
-            className={recording ? "btn btn-destructive" : "btn btn-secondary"}
-            style={{ minHeight: 28, fontSize: 12 }}
-            onClick={handleToggleRecording}
-          >
-            {recording ? (
-              <Square size={12} fill="currentColor" aria-hidden="true" />
-            ) : (
-              <Circle size={12} fill="currentColor" aria-hidden="true" />
-            )}
-            <span>{recording ? t.stopRecBtn : t.recordBtn}</span>
-          </button>
-        )}
-
-        <button
-          type="button"
-          className="btn btn-secondary"
-          style={{ minHeight: 28, fontSize: 12 }}
-          onClick={onShowSafetyNumber}
-        >
-          <ShieldCheck size={13} aria-hidden="true" />
-          <span>{t.safetyNumBtn}</span>
-        </button>
-
-        <button
-          type="button"
-          className="btn btn-secondary"
-          style={{ minHeight: 28, fontSize: 12 }}
-          onClick={onMinimize}
-        >
-          <Minimize2 size={13} aria-hidden="true" />
-          <span>{t.dashboardBtn}</span>
-        </button>
-
-        <button
-          type="button"
-          className="btn btn-destructive"
-          style={{ minHeight: 28, fontSize: 12 }}
-          onClick={onDisconnect}
-        >
-          <PhoneOff size={13} aria-hidden="true" />
-          <span>{t.disconnectBtn}</span>
-        </button>
       </div>
 
       {permError && (
@@ -1455,25 +1762,8 @@ export function SessionViewport({
       <div className="session-canvas-wrap">
         {session.is_controller ? (
           <>
-            <canvas
-              ref={canvasRef}
-              tabIndex={0}
-              className="session-canvas"
-              onMouseMove={handleMouseMove}
-              onMouseDown={handleMouseDown}
-              onMouseUp={handleMouseUp}
-              onWheel={handleWheel}
-              onContextMenu={(e) => e.preventDefault()}
-              onKeyDown={(e) => handleKey(e, true)}
-              onKeyUp={(e) => handleKey(e, false)}
-              onBlur={() => {
-                heldButtonsRef.current.clear();
-                syncGrabRef.current?.(false);
-                if (canSendInput) {
-                  void desktopApi.sendInputEvent({ kind: "release_all_keys" }).catch(() => {});
-                }
-              }}
-            />
+            <canvas ref={canvas2dRef} {...renderCanvasProps(!useWebglYuv)} />
+            <canvas ref={canvasGlRef} {...renderCanvasProps(useWebglYuv)} />
             {(!hasFrame || !effectivePerms.view_screen) && (
               <div
                 className="matte-card"

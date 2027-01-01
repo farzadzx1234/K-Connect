@@ -33,7 +33,7 @@ pub use features::{
 pub use session::{DecryptedOutcome, SessionEngine, SessionEvent, SessionState, is_channel_permitted};
 pub use store::{
     AddressBookEntry, AddressBookStore, AppSettings, SETTINGS_SCHEMA_VERSION, ServerProfile,
-    ServerProfileStore, SettingsStore,
+    ServerProfileStore, SettingsStore, UiLanguage, UiTemplate, UiTheme,
 };
 pub use stun::{probe_reflexive_addr, probe_reflexive_addr_with_retries, punch_udp_hole};
 pub use tls::{

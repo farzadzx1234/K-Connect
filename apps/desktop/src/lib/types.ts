@@ -162,6 +162,10 @@ export interface FirewallStatus {
   detail: string;
 }
 
+export type UiTemplate = "floating-island" | "porcelain-studio";
+export type UiTheme = "dark" | "light";
+export type UiLanguage = "fa" | "en";
+
 export interface AppSettings {
   display_name: string;
   share_root_dir: string | null;
@@ -173,6 +177,9 @@ export interface AppSettings {
   privacy_on_unattended: boolean;
   lan_discovery_enabled: boolean;
   default_full_drive_access: boolean;
+  ui_template?: UiTemplate;
+  theme?: UiTheme;
+  language?: UiLanguage;
   schema_version?: number;
   preferred_ciphers: Array<"ChaCha20Poly1305" | "Aes256Gcm">;
 }

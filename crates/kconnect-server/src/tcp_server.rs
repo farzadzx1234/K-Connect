@@ -1,15 +1,18 @@
 use std::net::SocketAddr;
 use std::sync::Arc;
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use kconnect_crypto::verify_register;
+use getrandom::SysRng;
+use kconnect_crypto::{verify_register, verify_takeover_ed25519};
 use kconnect_proto::{
-    FRAME_HEADER_LEN, FrameKind, RelayEnvelope, ServerSignalingMsg, WireFrame, encode_frame,
-    parse_header,
+    CAP_AUTH_TAKEOVER, FRAME_HEADER_LEN, FrameKind, RelayEnvelope, ServerSignalingMsg, WireFrame,
+    encode_frame, parse_header,
 };
+use rand_core::{TryRng as _, UnwrapErr};
+use subtle::ConstantTimeEq as _;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 use tokio_rustls::TlsAcceptor;
 use tracing::{debug, info, warn};
 
@@ -128,6 +131,13 @@ async fn handle_connection(
     guard: Arc<IpSecurityGuard>,
 ) {
     let _ = stream.set_nodelay(true);
+    {
+        let sock_ref = socket2::SockRef::from(&stream);
+        let keepalive = socket2::TcpKeepalive::new()
+            .with_time(Duration::from_secs(15))
+            .with_interval(Duration::from_secs(5));
+        let _ = sock_ref.set_tcp_keepalive(&keepalive);
+    }
     let peer_ip = peer_addr.ip();
 
     // Enforce strict pre-auth deadline covering both TLS handshake and initial Register.
@@ -276,6 +286,7 @@ async fn handle_connection(
     let conn_id = state.alloc_conn_id();
     let (ctrl_tx, mut ctrl_rx) = mpsc::channel::<Vec<u8>>(256);
     let (relay_tx, mut relay_rx) = mpsc::unbounded_channel::<QueuedRelayPacket>();
+    let (evict_tx, mut evict_rx) = watch::channel(false);
 
     let peer_handle = PeerHandle {
         conn_id,
@@ -284,21 +295,136 @@ async fn handle_connection(
         capability_flags,
         ctrl_tx: ctrl_tx.clone(),
         relay_tx,
+        evict_tx,
     };
 
-    if !state.try_register_peer(peer_handle).await {
-        let _ = write_signaling_direct(
-            &mut writer,
-            &ServerSignalingMsg::RegisterAck {
-                accepted: false,
-                reason: Some("device_id already active".into()),
-                server_time_unix_ms: now_ms,
-                observed_tcp_addr: peer_addr.to_string(),
-                udp_stun_port: state.udp_stun_port,
-            },
-        )
-        .await;
-        return;
+    let mut took_over = false;
+    if !state.try_register_peer(peer_handle.clone()).await {
+        let same_identity = (capability_flags & CAP_AUTH_TAKEOVER) != 0
+            && state
+                .existing_identity_fp(device_id)
+                .await
+                .is_some_and(|fp| bool::from(fp.ct_eq(&identity_fp)));
+        if !same_identity {
+            let _ = write_signaling_direct(
+                &mut writer,
+                &ServerSignalingMsg::RegisterAck {
+                    accepted: false,
+                    reason: Some("device_id already active".into()),
+                    server_time_unix_ms: now_ms,
+                    observed_tcp_addr: peer_addr.to_string(),
+                    udp_stun_port: state.udp_stun_port,
+                },
+            )
+            .await;
+            return;
+        }
+
+        let mut challenge_nonce = [0u8; 32];
+        if UnwrapErr(SysRng).try_fill_bytes(&mut challenge_nonce).is_err() {
+            return;
+        }
+        let challenge_msg = ServerSignalingMsg::TakeoverChallenge {
+            nonce: challenge_nonce,
+            server_time_unix_ms: current_unix_ms(),
+        };
+        if !matches!(
+            tokio::time::timeout_at(
+                pre_auth_deadline,
+                write_signaling_direct(&mut writer, &challenge_msg)
+            )
+            .await,
+            Ok(Ok(()))
+        ) {
+            return;
+        }
+
+        let resp_frame =
+            match tokio::time::timeout_at(pre_auth_deadline, read_wire_frame(&mut reader)).await {
+                Ok(Ok(f)) => f,
+                Ok(Err(_)) | Err(_) => {
+                    debug!(ip = %peer_ip, "takeover response missing or timed out");
+                    return;
+                }
+            };
+        if resp_frame.kind != FrameKind::ServerSignaling {
+            let _ = guard.record_auth_failure(peer_ip, Instant::now());
+            let _ = write_signaling_direct(
+                &mut writer,
+                &ServerSignalingMsg::RegisterAck {
+                    accepted: false,
+                    reason: Some("expected TakeoverResponse".into()),
+                    server_time_unix_ms: current_unix_ms(),
+                    observed_tcp_addr: peer_addr.to_string(),
+                    udp_stun_port: state.udp_stun_port,
+                },
+            )
+            .await;
+            return;
+        }
+
+        let Ok(ServerSignalingMsg::TakeoverResponse {
+            nonce: resp_nonce,
+            sig_ed25519,
+        }) = ServerSignalingMsg::decode(&resp_frame.payload)
+        else {
+            let _ = guard.record_auth_failure(peer_ip, Instant::now());
+            let _ = write_signaling_direct(
+                &mut writer,
+                &ServerSignalingMsg::RegisterAck {
+                    accepted: false,
+                    reason: Some("expected TakeoverResponse".into()),
+                    server_time_unix_ms: current_unix_ms(),
+                    observed_tcp_addr: peer_addr.to_string(),
+                    udp_stun_port: state.udp_stun_port,
+                },
+            )
+            .await;
+            return;
+        };
+
+        let nonce_ok = bool::from(resp_nonce.ct_eq(&challenge_nonce));
+        let sig_ok = nonce_ok
+            && verify_takeover_ed25519(
+                &state.server_spk,
+                device_id,
+                &ed25519_pk,
+                &challenge_nonce,
+                &sig_ed25519,
+            )
+            .is_ok();
+
+        if !sig_ok {
+            let _ = guard.record_auth_failure(peer_ip, Instant::now());
+            let _ = write_signaling_direct(
+                &mut writer,
+                &ServerSignalingMsg::RegisterAck {
+                    accepted: false,
+                    reason: Some("invalid takeover challenge signature".into()),
+                    server_time_unix_ms: current_unix_ms(),
+                    observed_tcp_addr: peer_addr.to_string(),
+                    udp_stun_port: state.udp_stun_port,
+                },
+            )
+            .await;
+            return;
+        }
+
+        if state.replace_peer_on_takeover(peer_handle).await.is_err() {
+            let _ = write_signaling_direct(
+                &mut writer,
+                &ServerSignalingMsg::RegisterAck {
+                    accepted: false,
+                    reason: Some("device_id already active".into()),
+                    server_time_unix_ms: current_unix_ms(),
+                    observed_tcp_addr: peer_addr.to_string(),
+                    udp_stun_port: state.udp_stun_port,
+                },
+            )
+            .await;
+            return;
+        }
+        took_over = true;
     }
 
     guard.record_auth_success(peer_ip);
@@ -308,7 +434,7 @@ async fn handle_connection(
         &ServerSignalingMsg::RegisterAck {
             accepted: true,
             reason: None,
-            server_time_unix_ms: now_ms,
+            server_time_unix_ms: current_unix_ms(),
             observed_tcp_addr: peer_addr.to_string(),
             udp_stun_port: state.udp_stun_port,
         },
@@ -320,7 +446,11 @@ async fn handle_connection(
         return;
     }
 
-    info!(device_id = %device_id, conn_id, "peer authenticated");
+    if took_over {
+        info!(device_id = %device_id, conn_id, "peer authenticated via takeover");
+    } else {
+        info!(device_id = %device_id, conn_id, "peer authenticated");
+    }
 
     let writer_task = tokio::spawn(async move {
         loop {
@@ -340,7 +470,21 @@ async fn handle_connection(
                     if writer.write_all(&pkt.frame_bytes).await.is_err() {
                         break;
                     }
-                    if relay_rx.is_empty() && writer.flush().await.is_err() {
+                    let mut batch = 1usize;
+                    let mut write_failed = false;
+                    while batch < 16 {
+                        match relay_rx.try_recv() {
+                            Ok(next_pkt) => {
+                                if writer.write_all(&next_pkt.frame_bytes).await.is_err() {
+                                    write_failed = true;
+                                    break;
+                                }
+                                batch += 1;
+                            }
+                            Err(_) => break,
+                        }
+                    }
+                    if write_failed || writer.flush().await.is_err() {
                         break;
                     }
                 }
@@ -353,12 +497,21 @@ async fn handle_connection(
     let mut signaling_limiter =
         SignalingRateLimiter::new(SIGNALING_RATE_BURST, SIGNALING_RATE_PER_SEC, Instant::now());
     loop {
-        let frame = match tokio::time::timeout(idle_timeout, read_wire_frame(&mut reader)).await {
-            Ok(Ok(f)) => f,
-            Ok(Err(_)) => break,
-            Err(_) => {
-                debug!(device_id = %device_id, conn_id, "evicting idle peer");
+        let frame = tokio::select! {
+            biased;
+            _ = evict_rx.changed() => {
+                debug!(device_id = %device_id, conn_id, "evicting superseded peer connection");
                 break;
+            }
+            res = tokio::time::timeout(idle_timeout, read_wire_frame(&mut reader)) => {
+                match res {
+                    Ok(Ok(f)) => f,
+                    Ok(Err(_)) => break,
+                    Err(_) => {
+                        debug!(device_id = %device_id, conn_id, "evicting idle peer");
+                        break;
+                    }
+                }
             }
         };
 
@@ -482,7 +635,7 @@ async fn handle_connection(
                         debug!(
                             device_id = %device_id,
                             conn_id,
-                            "relay session queue full or peer closed; relay torn down"
+                            "relay session queue full or peer closed"
                         );
                     }
                 }

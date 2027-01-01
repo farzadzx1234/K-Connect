@@ -24,7 +24,8 @@ pub use safety::{
 };
 pub use session::SessionMessage;
 pub use signaling::{
-    LanDiscoveryBeacon, ServerSignalingMsg, UdpProbeReq, UdpProbeResp, register_signing_payload,
+    CAP_AUTH_TAKEOVER, LanDiscoveryBeacon, ServerSignalingMsg, UdpProbeReq, UdpProbeResp,
+    register_signing_payload, takeover_signing_payload,
 };
 pub use types::{
     AudioFormat, ChannelId, CipherSuite, DeviceId, DirEntry, MonitorInfo, MouseBtn,
@@ -206,6 +207,29 @@ mod tests {
             ServerSignalingMsg::decode(&reg.encode().expect("enc")).expect("dec"),
             reg
         );
+
+        let challenge = ServerSignalingMsg::TakeoverChallenge {
+            nonce: [0xAB; 32],
+            server_time_unix_ms: 1_700_000_000_999,
+        };
+        assert_eq!(
+            ServerSignalingMsg::decode(&challenge.encode().expect("enc ch")).expect("dec ch"),
+            challenge
+        );
+
+        let response = ServerSignalingMsg::TakeoverResponse {
+            nonce: [0xAB; 32],
+            sig_ed25519: [0xCD; 64],
+        };
+        assert_eq!(
+            ServerSignalingMsg::decode(&response.encode().expect("enc resp")).expect("dec resp"),
+            response
+        );
+
+        let tp = takeover_signing_payload(&[0x11; 32], dev, &[0xAB; 32]);
+        assert_eq!(tp.len(), 20 + 32 + 4 + 32);
+        assert!(tp.starts_with(b"kconnect-takeover-v1"));
+        assert_eq!(CAP_AUTH_TAKEOVER, 1 << 7);
 
         let probe_req = UdpProbeReq::new([5u8; 16], [6u8; 16]);
         assert_eq!(
