@@ -1,5 +1,5 @@
 use std::fs::{self, File};
-use std::io::BufWriter;
+use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
 
 use chacha20poly1305::{
@@ -19,11 +19,11 @@ pub struct Mp4Recorder {
     temp_mp4_path: PathBuf,
     width: u16,
     height: u16,
-    timescale: u32,
+    pending: Option<Mp4Sample>,
     writer: Option<Mp4Writer<BufWriter<File>>>,
     track_added: bool,
     start_timestamp_us: Option<u64>,
-    last_pts_ms: u64,
+    last_duration: u32,
     encryption_key: Option<[u8; 32]>,
 }
 
@@ -67,11 +67,11 @@ impl Mp4Recorder {
             temp_mp4_path,
             width: u16::try_from(width).map_err(|_| CoreError::Mp4("width overflow".into()))?,
             height: u16::try_from(height).map_err(|_| CoreError::Mp4("height overflow".into()))?,
-            timescale: 1000,
+            pending: None,
             writer: Some(writer),
             track_added: false,
             start_timestamp_us: None,
-            last_pts_ms: 0,
+            last_duration: 33,
             encryption_key,
         })
     }
@@ -139,20 +139,21 @@ impl Mp4Recorder {
 
         let base = *self.start_timestamp_us.get_or_insert(timestamp_us);
         let pts_ms = timestamp_us.saturating_sub(base) / 1000;
-        let duration = pts_ms.saturating_sub(self.last_pts_ms).max(1) as u32;
-        self.last_pts_ms = pts_ms;
-
-        let sample = Mp4Sample {
+        // A sample's duration is known only when the following frame arrives.
+        if let Some(mut previous) = self.pending.take() {
+            self.last_duration = pts_ms
+                .saturating_sub(previous.start_time)
+                .clamp(1, u64::from(u32::MAX)) as u32;
+            previous.duration = self.last_duration;
+            writer.write_sample(1, &previous).map_err(|e| CoreError::Mp4(e.to_string()))?;
+        }
+        self.pending = Some(Mp4Sample {
             start_time: pts_ms,
-            duration,
+            duration: self.last_duration,
             rendering_offset: 0,
             is_sync: is_keyframe,
             bytes: Bytes::from(avcc_payload),
-        };
-        writer
-            .write_sample(1, &sample)
-            .map_err(|e| CoreError::Mp4(e.to_string()))?;
-        let _ = self.timescale;
+        });
         Ok(())
     }
 
@@ -161,10 +162,14 @@ impl Mp4Recorder {
         let Some(mut writer) = self.writer.take() else {
             return Ok(());
         };
+        // Use the most recent interval for the last frame (33 ms for a single frame).
+        if let Some(last) = self.pending.take() {
+            writer.write_sample(1, &last).map_err(|e| CoreError::Mp4(e.to_string()))?;
+        }
         writer
             .write_end()
             .map_err(|e| CoreError::Mp4(e.to_string()))?;
-        drop(writer);
+        writer.into_writer().flush()?;
 
         if let Some(key) = self.encryption_key {
             let plain = fs::read(&self.temp_mp4_path)?;
@@ -238,4 +243,27 @@ pub fn split_annexb_nals(data: &[u8]) -> Vec<&[u8]> {
         }
     }
     nals
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn frame_durations_follow_next_timestamp_and_finish_writes_last_frame() {
+        let path = std::env::temp_dir().join(format!("kc-timing-{}.mp4", std::process::id()));
+        let mut rec = Mp4Recorder::new(&path, 64, 64, None).unwrap();
+        let frame = [0,0,1,0x67,0x64,0,0x1f,0,0,1,0x68,1,0,0,1,0x65,1];
+        for pts in [500_000, 600_000, 750_000] {
+            rec.write_h264_annexb(pts, true, &frame).unwrap();
+        }
+        rec.finish().unwrap();
+        let mut reader = mp4::read_mp4(File::open(&path).unwrap()).unwrap();
+        for (index, expected) in [100, 150, 150].into_iter().enumerate() {
+            let sample = reader.read_sample(1, index as u32 + 1).unwrap().unwrap();
+            assert_eq!(sample.duration, expected);
+        }
+        drop(reader);
+        fs::remove_file(path).unwrap();
+    }
 }

@@ -488,7 +488,7 @@ impl FileTransferManager {
     }
 
     /// Accept an incoming `FileOffer`, validate destination path strictly inside `share_root`,
-    /// inspect existing `.part` file for resume, and return `FileResumeReq` (or immediate `FileAck` for 0-byte file).
+    /// inspect existing `.part` file for resume, and return `FileResumeReq` (or immediate `FileAck` for a complete file).
     pub fn accept_offer(
         &mut self,
         transfer_id: u64,
@@ -568,7 +568,10 @@ impl FileTransferManager {
             File::create(&part_path)?;
         }
 
-        if size == 0 {
+        // A crash can leave a complete staging file before the final rename.
+        // Requesting a resume at EOF would leave both peers waiting for an ACK.
+        if existing_len == size {
+            self.incoming.remove(&transfer_id);
             let (_, actual_hash) = hash_file_blake3(&part_path)?;
             let verified_ok = actual_hash == blake3_full;
             if verified_ok {
@@ -578,7 +581,7 @@ impl FileTransferManager {
             }
             return Ok(SessionMessage::FileAck {
                 transfer_id,
-                next_offset: 0,
+                next_offset: size,
                 complete: true,
                 verified_ok,
             });
