@@ -276,6 +276,16 @@ body,
   box-shadow: 0 0 0 3px rgba(34, 197, 94, 0.18);
 }
 
+.kc-status-dot.connecting {
+  background: #f59e0b;
+  box-shadow: 0 0 0 3px rgba(245, 158, 11, 0.22);
+}
+
+.kc-status-dot.offline {
+  background: #ef4444;
+  box-shadow: 0 0 0 3px rgba(239, 68, 68, 0.22);
+}
+
 .kc-relay-pill {
   display: inline-flex;
   align-items: center;
@@ -298,6 +308,18 @@ body,
   background: var(--status-green-bg);
   border-color: rgba(34, 197, 94, 0.28);
   color: var(--status-green-fg);
+}
+
+.kc-relay-pill.is-connecting {
+  background: var(--status-orange-bg);
+  border-color: rgba(245, 158, 11, 0.32);
+  color: var(--status-orange-fg);
+}
+
+.kc-relay-pill.is-offline {
+  background: var(--status-red-bg);
+  border-color: rgba(239, 68, 68, 0.36);
+  color: var(--status-red-fg);
 }
 
 .kc-relay-pill:hover {

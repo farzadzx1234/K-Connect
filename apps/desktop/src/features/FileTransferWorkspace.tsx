@@ -111,6 +111,9 @@ export function FileTransferWorkspace({ session, compact = false }: FileTransfer
   const [remoteError, setRemoteError] = useState<string | null>(null);
   const [loadingRemote, setLoadingRemote] = useState(false);
   const remotePathRef = useRef("");
+  const localReqSeqRef = useRef(0);
+  const remoteReqSeqRef = useRef(0);
+  const prevFullDriveRef = useRef(false);
 
   const [transfers, setTransfers] = useState<FileTransferItemDto[]>([]);
   const [actionError, setActionError] = useState<string | null>(null);
@@ -127,14 +130,20 @@ export function FileTransferWorkspace({ session, compact = false }: FileTransfer
   }, [remotePath]);
 
   const refreshLocal = useCallback(async (dirPath: string) => {
+    const reqId = ++localReqSeqRef.current;
     setLocalError(null);
     try {
       const res = await featuresApi.listLocalDir(dirPath);
+      if (reqId !== localReqSeqRef.current) return;
       setLocalPath(res.path);
       setLocalEntries(res.entries);
+      if (dirPath === DRIVES_ROOT && !res.error) {
+        setLocalDrives(res.entries.filter((e) => e.is_dir));
+      }
       if (res.root_display) setLocalRoot(res.root_display);
       if (res.error) setLocalError(res.error);
     } catch (err) {
+      if (reqId !== localReqSeqRef.current) return;
       setLocalError(err instanceof Error ? err.message : String(err));
     }
   }, []);
@@ -142,17 +151,25 @@ export function FileTransferWorkspace({ session, compact = false }: FileTransfer
   const refreshRemote = useCallback(
     async (dirPath: string) => {
       if (!canFileTransfer) return;
+      const reqId = ++remoteReqSeqRef.current;
       setLoadingRemote(true);
       setRemoteError(null);
       try {
         const res = await featuresApi.listRemoteDir(dirPath);
+        if (reqId !== remoteReqSeqRef.current) return;
         setRemotePath(res.path);
         setRemoteEntries(res.entries);
+        if (dirPath === DRIVES_ROOT && !res.error) {
+          setRemoteDrives(res.entries.filter((e) => e.is_dir));
+        }
         if (res.error) setRemoteError(res.error);
       } catch (err) {
+        if (reqId !== remoteReqSeqRef.current) return;
         setRemoteError(err instanceof Error ? err.message : String(err));
       } finally {
-        setLoadingRemote(false);
+        if (reqId === remoteReqSeqRef.current) {
+          setLoadingRemote(false);
+        }
       }
     },
     [canFileTransfer]
@@ -187,6 +204,8 @@ export function FileTransferWorkspace({ session, compact = false }: FileTransfer
   }, [canFileTransfer, remoteFullDriveAccess, refreshRemote]);
 
   useEffect(() => {
+    const justEnabledDrives = remoteFullDriveAccess && !prevFullDriveRef.current;
+    prevFullDriveRef.current = remoteFullDriveAccess;
     if (!canFileTransfer || !remoteFullDriveAccess) {
       setRemoteDrives([]);
       return;
@@ -195,12 +214,23 @@ export function FileTransferWorkspace({ session, compact = false }: FileTransfer
     featuresApi
       .listRemoteDir(DRIVES_ROOT)
       .then((res) => {
-        if (!cancelled && !res.error) {
-          setRemoteDrives(res.entries.filter((e) => e.is_dir));
+        if (cancelled) return;
+        if (!res.error) {
+          const drives = res.entries.filter((e) => e.is_dir);
+          setRemoteDrives(drives);
+          if (justEnabledDrives && !remotePathRef.current) {
+            setRemotePath(DRIVES_ROOT);
+            setRemoteEntries(drives);
+          }
+        } else {
+          setRemoteError(res.error);
         }
       })
-      .catch(() => {
-        if (!cancelled) setRemoteDrives([]);
+      .catch((err) => {
+        if (!cancelled) {
+          setRemoteDrives([]);
+          setRemoteError(err instanceof Error ? err.message : String(err));
+        }
       });
     return () => {
       cancelled = true;
@@ -367,6 +397,15 @@ export function FileTransferWorkspace({ session, compact = false }: FileTransfer
               <Folder size={12} aria-hidden="true" />
               <span>{sharedFolderLabel}</span>
             </button>
+            <button
+              type="button"
+              className={`kc-drive-chip${localPath === DRIVES_ROOT ? " is-active" : ""}`}
+              aria-pressed={localPath === DRIVES_ROOT}
+              onClick={() => void refreshLocal(DRIVES_ROOT)}
+            >
+              <HardDrive size={12} aria-hidden="true" />
+              <span>{drivesLabel}</span>
+            </button>
             {localDrives.map((drive) => {
               const active = driveMatchesPath(drive.name, localPath);
               return (
@@ -486,6 +525,7 @@ export function FileTransferWorkspace({ session, compact = false }: FileTransfer
                     }}
                     disabled={!entry.is_dir}
                     onClick={() => void refreshLocal(joinPath(localPath, entry.name))}
+                    onDoubleClick={() => void refreshLocal(joinPath(localPath, entry.name))}
                   >
                     {entry.is_dir ? (
                       localPath === DRIVES_ROOT ? (
@@ -615,6 +655,15 @@ export function FileTransferWorkspace({ session, compact = false }: FileTransfer
               >
                 <Folder size={12} aria-hidden="true" />
                 <span>{sharedFolderLabel}</span>
+              </button>
+              <button
+                type="button"
+                className={`kc-drive-chip${remotePath === DRIVES_ROOT ? " is-active" : ""}`}
+                aria-pressed={remotePath === DRIVES_ROOT}
+                onClick={() => void refreshRemote(DRIVES_ROOT)}
+              >
+                <HardDrive size={12} aria-hidden="true" />
+                <span>{drivesLabel}</span>
               </button>
               {remoteDrives.map((drive) => {
                 const active = driveMatchesPath(drive.name, remotePath);
@@ -763,6 +812,7 @@ export function FileTransferWorkspace({ session, compact = false }: FileTransfer
                     }}
                     disabled={!entry.is_dir}
                     onClick={() => void refreshRemote(joinPath(remotePath, entry.name))}
+                    onDoubleClick={() => void refreshRemote(joinPath(remotePath, entry.name))}
                   >
                     {entry.is_dir ? (
                       remotePath === DRIVES_ROOT ? (

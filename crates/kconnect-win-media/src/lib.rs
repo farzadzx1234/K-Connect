@@ -17,7 +17,9 @@ pub use capture::{WinScreenCapturer, enumerate_monitors_internal};
 #[cfg(windows)]
 pub use clipboard::WinClipboardProvider;
 #[cfg(windows)]
-pub use codec::{HybridH264Encoder, OpenH264Codec, probe_media_foundation_hw_h264};
+pub use codec::{
+    HybridH264Encoder, OpenH264Codec, encode_bgra_sharp_png, probe_media_foundation_hw_h264,
+};
 #[cfg(windows)]
 pub use input::{
     ScreenRect, WinInputInjector, map_normalized_to_virtual_desktop, resolve_scan_code,

@@ -186,12 +186,14 @@ mod imp {
 
         fn build_encoder(target_bitrate_kbps: u32, target_fps: u8) -> Result<(Encoder, u32, u8), CoreError> {
             let api = OpenH264API::from_source();
-            let clamped_kbps = target_bitrate_kbps.clamp(400, 30_000);
+            let clamped_kbps = target_bitrate_kbps.clamp(400, 40_000);
             let clamped_fps = target_fps.clamp(10, 60);
             // Multi-slice (48 KB) unlocks OpenH264's multi-threaded encoder (~4.3x faster than single-slice);
             // CameraVideoRealTime + Complexity::Low avoids OpenH264's 63ms/frame single-threaded VAA screen-scroll pass
-            // while QP(8, 22) >= 8 Mbps / (12, 26) < 8 Mbps keeps desktop text crisp at 60+ FPS under BT.601 limited-range.
-            let qp_range = if clamped_kbps >= 8_000 {
+            // while tighter QP bands keep desktop text razor-sharp at 60+ FPS under BT.601 limited-range.
+            let qp_range = if clamped_kbps >= 12_000 {
+                QpRange::new(6, 18)
+            } else if clamped_kbps >= 6_000 {
                 QpRange::new(8, 22)
             } else {
                 QpRange::new(12, 26)
@@ -207,7 +209,7 @@ mod imp {
                 .adaptive_quantization(false)
                 .scene_change_detect(true)
                 .background_detection(false)
-                .intra_frame_period(IntraFramePeriod::from_num_frames(120))
+                .intra_frame_period(IntraFramePeriod::from_num_frames(300))
                 .max_slice_len(48_000)
                 .vui(VuiConfig::bt601())
                 .num_threads(Self::encoder_threads());
@@ -272,7 +274,7 @@ mod imp {
         /// Dynamically reconfigure target bitrate and FPS with hysteresis to avoid
         /// unnecessary encoder resets on minor bandwidth jitter.
         pub fn reconfigure_bitrate(&mut self, kbps: u32, fps: u8) -> Result<(), CoreError> {
-            let target_kbps = kbps.clamp(400, 30_000);
+            let target_kbps = kbps.clamp(400, 40_000);
             let target_fps = fps.clamp(10, 60);
             let kbps_delta_pct = (target_kbps.abs_diff(self.current_kbps) * 100) / self.current_kbps.max(1);
             if kbps_delta_pct < 25 && target_fps.abs_diff(self.current_fps) < 10 {
@@ -550,7 +552,7 @@ mod imp {
                 hw_produced_any: false,
                 hw_consecutive_errors: 0,
                 hw_consecutive_empty: 0,
-                target_bitrate_kbps: target_bitrate_kbps.clamp(400, 30_000),
+                target_bitrate_kbps: target_bitrate_kbps.clamp(400, 40_000),
                 target_fps: target_fps.clamp(10, 60),
                 max_encode_width: DEFAULT_MAX_ENCODE_WIDTH,
                 scale_scratch: Vec::new(),
@@ -578,7 +580,7 @@ mod imp {
         }
 
         pub fn reconfigure_bitrate(&mut self, kbps: u32, fps: u8) -> Result<(), CoreError> {
-            self.target_bitrate_kbps = kbps.clamp(400, 30_000);
+            self.target_bitrate_kbps = kbps.clamp(400, 40_000);
             self.target_fps = fps.clamp(10, 60);
             if let Some(hw) = self.hw.as_mut() {
                 let _ = hw.reconfigure_bitrate(self.target_bitrate_kbps, self.target_fps);
@@ -735,11 +737,62 @@ mod imp {
             sw.encode_bgra(width, height, stride, bgra, force_idr).map(Some)
         }
     }
+
+    /// Encode a raw BGRA desktop frame into a lossless 4:4:4 RGB24 PNG still refresh
+    /// for crystal-clear static text (DeskRT-style). Returns `None` if dimensions are
+    /// invalid, encoding fails, or the output exceeds `max_bytes`.
+    pub fn encode_bgra_sharp_png(
+        width: u32,
+        height: u32,
+        stride: u32,
+        bgra: &[u8],
+        max_bytes: usize,
+    ) -> Option<Vec<u8>> {
+        let w = width as usize;
+        let h = height as usize;
+        let st = stride as usize;
+        if w == 0 || h == 0 || max_bytes == 0 {
+            return None;
+        }
+        let min_row = w.checked_mul(4)?;
+        if st < min_row || bgra.len() < (h - 1).checked_mul(st)?.checked_add(min_row)? {
+            return None;
+        }
+
+        let mut rgb = Vec::with_capacity(w * h * 3);
+        for row in 0..h {
+            let src_row = &bgra[row * st..row * st + min_row];
+            for px in src_row.chunks_exact(4) {
+                rgb.push(px[2]);
+                rgb.push(px[1]);
+                rgb.push(px[0]);
+            }
+        }
+
+        let mut out = Vec::with_capacity((max_bytes / 4).clamp(4096, 256 * 1024));
+        {
+            let mut encoder = png::Encoder::new(&mut out, width, height);
+            encoder.set_color(png::ColorType::Rgb);
+            encoder.set_depth(png::BitDepth::Eight);
+            encoder.set_compression(png::Compression::Fast);
+            encoder.set_filter(png::Filter::Sub);
+            let mut writer = encoder.write_header().ok()?;
+            writer.write_image_data(&rgb).ok()?;
+            writer.finish().ok()?;
+        }
+
+        if out.is_empty() || out.len() > max_bytes {
+            None
+        } else {
+            Some(out)
+        }
+    }
 }
 
 #[cfg(windows)]
 pub use imp::{
-    HybridH264Encoder, OpenH264Codec, downscale_bgra_bilinear, probe_media_foundation_hw_h264,
+    HybridH264Encoder, OpenH264Codec, downscale_bgra_bilinear, encode_bgra_sharp_png,
+    probe_media_foundation_hw_h264,
 };
 
 #[cfg(all(test, windows))]
@@ -764,12 +817,34 @@ mod tests {
     }
 
     #[test]
-    fn encoder_bitrate_ceilings_match_30_mbps() {
-        let codec = OpenH264Codec::new(35_000, 60).expect("init OpenH264Codec");
-        assert_eq!(codec.current_bitrate_kbps(), 30_000);
+    fn encoder_bitrate_ceilings_match_40_mbps() {
+        let codec = OpenH264Codec::new(45_000, 60).expect("init OpenH264Codec");
+        assert_eq!(codec.current_bitrate_kbps(), 40_000);
         assert_eq!(codec.current_fps(), 60);
 
-        let mut hybrid = HybridH264Encoder::new(35_000, 60);
-        hybrid.reconfigure_bitrate(24_000, 60).expect("reconfigure hybrid");
+        let mut hybrid = HybridH264Encoder::new(45_000, 60);
+        hybrid.reconfigure_bitrate(28_000, 60).expect("reconfigure hybrid");
+    }
+
+    #[test]
+    fn encode_bgra_sharp_png_produces_valid_compact_png() {
+        let w = 320u32;
+        let h = 180u32;
+        let mut bgra = vec![255u8; (w * h * 4) as usize];
+        // Draw crisp black horizontal bars to simulate UI text lines
+        for y in (20..160).step_by(12) {
+            for x in 20..300 {
+                let o = ((y * w + x) * 4) as usize;
+                bgra[o] = 16;
+                bgra[o + 1] = 24;
+                bgra[o + 2] = 28;
+            }
+        }
+        let png_bytes = encode_bgra_sharp_png(w, h, w * 4, &bgra, 1_500_000)
+            .expect("expected valid sharp PNG bytes");
+        assert!(png_bytes.starts_with(b"\x89PNG\r\n\x1a\n"));
+        assert!(png_bytes.len() < 16_000);
+        // Enforces max_bytes ceiling cleanly
+        assert!(encode_bgra_sharp_png(w, h, w * 4, &bgra, 8).is_none());
     }
 }

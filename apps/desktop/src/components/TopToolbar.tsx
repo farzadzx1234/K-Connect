@@ -8,7 +8,7 @@ import {
 } from "lucide-react";
 import { useState, type FormEvent, type RefObject } from "react";
 import { useI18n } from "../lib/i18n";
-import type { NavTab, ServerProfile, SessionState, UiTemplate } from "../lib/types";
+import type { NavTab, ServerConnectionStatus, ServerProfile, SessionState, UiTemplate } from "../lib/types";
 import { BrandMark, Sidebar, type OverviewFilter } from "./Sidebar";
 
 interface TopToolbarProps {
@@ -19,6 +19,7 @@ interface TopToolbarProps {
   serverCount: number;
   session: SessionState;
   activeServer: ServerProfile | null;
+  serverStatus: ServerConnectionStatus;
   connecting: boolean;
   theme: "light" | "dark";
   addressInputRef?: RefObject<HTMLInputElement | null>;
@@ -43,6 +44,7 @@ export function TopToolbar({
   serverCount,
   session,
   activeServer,
+  serverStatus,
   connecting,
   theme,
   addressInputRef,
@@ -75,17 +77,52 @@ export function TopToolbar({
     onQuickConnect(val, pw.trim() || undefined);
   };
 
-  const relayLabel = activeServer
-    ? activeServer.last_rtt_ms !== null
-      ? isFa
-        ? `${template === "porcelain-studio" ? "PQ-TLS" : "رله امن"} · ${activeServer.last_rtt_ms} ms`
-        : `${template === "porcelain-studio" ? "PQ-TLS" : "Private Relay"} · ${activeServer.last_rtt_ms} ms`
-      : isFa
+  const effectiveServerState = !activeServer ? "no_server" : serverStatus.state;
+  const serverPillClass =
+    effectiveServerState === "connected"
+      ? " is-online"
+      : effectiveServerState === "disconnected"
+        ? " is-offline"
+        : effectiveServerState === "connecting" || effectiveServerState === "reconnecting"
+          ? " is-connecting"
+          : "";
+  const serverDotClass =
+    effectiveServerState === "connected"
+      ? " online"
+      : effectiveServerState === "disconnected"
+        ? " offline"
+        : effectiveServerState === "connecting" || effectiveServerState === "reconnecting"
+          ? " connecting"
+          : "";
+
+  const relayLabel = (() => {
+    if (!activeServer || effectiveServerState === "no_server") {
+      return t.lanOnlyShort;
+    }
+    if (effectiveServerState === "connected") {
+      const rtt = serverStatus.rtt_ms ?? activeServer.last_rtt_ms;
+      if (rtt !== null) {
+        return isFa
+          ? `${template === "porcelain-studio" ? "PQ-TLS" : "رله امن"} · ${rtt} ms`
+          : `${template === "porcelain-studio" ? "PQ-TLS" : "Private Relay"} · ${rtt} ms`;
+      }
+      return isFa
         ? "سرور متصل"
         : template === "porcelain-studio"
           ? "PQ-TLS Online"
-          : "Private Relay"
-    : t.lanOnlyShort;
+          : "Private Relay";
+    }
+    if (effectiveServerState === "connecting" || effectiveServerState === "reconnecting") {
+      return isFa ? "در حال اتصال به سرور…" : "Connecting…";
+    }
+    return isFa ? "سرور قطع است" : "Server Offline";
+  })();
+
+  const relayTooltip = activeServer
+    ? effectiveServerState === "disconnected" && serverStatus.detail
+      ? `${activeServer.host}:${activeServer.port} — ${serverStatus.detail}`
+      : `${activeServer.host}:${activeServer.port}`
+    : t.manageServers;
 
   return (
     <header className="kc-header-wrap">
@@ -124,11 +161,11 @@ export function TopToolbar({
 
           <button
             type="button"
-            className={`kc-relay-pill${activeServer ? " is-online" : ""}`}
+            className={`kc-relay-pill${serverPillClass}`}
             onClick={onOpenServers}
-            title={activeServer ? `${activeServer.host}:${activeServer.port}` : t.manageServers}
+            title={relayTooltip}
           >
-            <span className={`kc-status-dot${activeServer ? " online" : ""}`} aria-hidden="true" />
+            <span className={`kc-status-dot${serverDotClass}`} aria-hidden="true" />
             <span className="kc-relay-pill-text ltr-num">{relayLabel}</span>
           </button>
 
@@ -160,7 +197,7 @@ export function TopToolbar({
           <form onSubmit={handleSubmit} className="kc-subnav-connect" aria-label={t.addressPlaceholder}>
             <div className="kc-subnav-input-wrap">
               <span
-                className={`kc-status-dot${activeServer ? " online" : ""}`}
+                className={`kc-status-dot${serverDotClass}`}
                 aria-hidden="true"
               />
               <input

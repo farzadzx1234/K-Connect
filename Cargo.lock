@@ -2247,6 +2247,7 @@ dependencies = [
  "kconnect-core",
  "kconnect-proto",
  "openh264",
+ "png",
  "rusty-opus",
  "thiserror 2.0.27",
  "tokio",

@@ -116,12 +116,15 @@ impl CipherSuite {
 #[repr(u8)]
 pub enum VideoCodec {
     H264 = 1,
+    /// Lossless RGB 4:4:4 PNG still refresh sent when desktop settles static (DeskRT-style crisp text).
+    PngStill = 2,
 }
 
 impl VideoCodec {
     pub const fn from_u8(v: u8) -> Result<Self, ProtoError> {
         match v {
             1 => Ok(Self::H264),
+            2 => Ok(Self::PngStill),
             _ => Err(ProtoError::MalformedPayload("unknown video codec")),
         }
     }
@@ -278,4 +281,16 @@ pub struct DirEntry {
     pub is_dir: bool,
     pub size: u64,
     pub modified_unix_ms: u64,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn video_codec_png_still_roundtrip() {
+        assert_eq!(VideoCodec::from_u8(1).unwrap(), VideoCodec::H264);
+        assert_eq!(VideoCodec::from_u8(2).unwrap(), VideoCodec::PngStill);
+        assert!(VideoCodec::from_u8(99).is_err());
+    }
 }

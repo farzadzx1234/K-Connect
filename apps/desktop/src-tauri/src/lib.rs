@@ -294,6 +294,7 @@ pub fn run() {
             commands::set_display_name,
             commands::set_unattended_password,
             commands::list_servers,
+            commands::get_server_status,
             commands::add_server_from_uri,
             commands::add_server_manual,
             commands::remove_server,

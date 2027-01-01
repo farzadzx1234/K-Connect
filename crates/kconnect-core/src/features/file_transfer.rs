@@ -19,18 +19,11 @@ pub const DEFAULT_CHUNK_SIZE: u32 = 64 * 1024;
 pub const MAX_CHUNK_SIZE: u32 = 1024 * 1024;
 
 fn is_symlink_or_reparse(meta: &Metadata) -> bool {
-    if meta.file_type().is_symlink() {
-        return true;
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt;
-        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
-        if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
-            return true;
-        }
-    }
-    false
+    // On Windows (Rust 1.75+), `file_type().is_symlink()` detects both IO_REPARSE_TAG_SYMLINK
+    // and IO_REPARSE_TAG_MOUNT_POINT (junctions), while permitting benign cloud/OneDrive
+    // placeholder reparse tags (IO_REPARSE_TAG_CLOUD_*). `resolve_full_drive_path` also
+    // canonicalizes the ancestor and enforces drive-root & protected-write checks.
+    meta.file_type().is_symlink()
 }
 
 fn sanitize_canonical_windows_path(canonical: &Path, expected_drive: u8) -> Result<String, CoreError> {
@@ -681,5 +674,23 @@ impl FileTransferManager {
             let _ = fs::remove_file(inc.part_path);
         }
         self.outgoing.remove(&transfer_id);
+    }
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolve_full_drive_path_accepts_system_drive_and_rejects_protected_write() {
+        let drives = list_logical_drives();
+        assert!(!drives.is_empty(), "expected at least one logical drive on Windows");
+        let root = &drives[0].name;
+        let resolved = resolve_full_drive_path(root, false).expect("root drive should resolve for read");
+        assert!(resolved.is_dir());
+
+        // Protected OS write path must remain blocked even when full_drive_access is enabled.
+        let win_target = format!("{root}Windows\\System32\\kconnect_blocked_test.bin");
+        assert!(resolve_full_drive_path(&win_target, true).is_err());
     }
 }

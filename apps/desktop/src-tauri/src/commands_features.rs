@@ -713,10 +713,23 @@ pub async fn handle_incoming_feature_message_inner(
                 error,
                 root_display,
             };
-            if let Some(waiters) = state.features.dir_list_waiters.lock().await.remove(&path) {
-                for tx in waiters {
-                    let _ = tx.send(dto.clone());
+            let mut waiter_list = {
+                let mut waiters = state.features.dir_list_waiters.lock().await;
+                let mut list = waiters.remove(&path).unwrap_or_default();
+                if list.is_empty() && is_drive_or_absolute_path(&path) {
+                    let norm_key = path.to_ascii_lowercase();
+                    let matched_key = waiters
+                        .keys()
+                        .find(|k| k.to_ascii_lowercase() == norm_key)
+                        .cloned();
+                    if let Some(k) = matched_key {
+                        list = waiters.remove(&k).unwrap_or_default();
+                    }
                 }
+                list
+            };
+            for tx in waiter_list.drain(..) {
+                let _ = tx.send(dto.clone());
             }
             if let Some(ah) = app {
                 let _ = ah.emit("kconnect://dir-list", dto);
@@ -1511,7 +1524,12 @@ pub async fn list_remote_dir(
     state: State<'_, Arc<DesktopAppState>>,
     path: Option<String>,
 ) -> Result<DirListResultDto, String> {
-    let rel = path.unwrap_or_default();
+    let raw_rel = path.unwrap_or_default();
+    let rel = if raw_rel != DRIVES_ROOT_PATH && is_drive_or_absolute_path(&raw_rel) {
+        validate_full_drive_path(&raw_rel).map_err(|e| e.to_string())?
+    } else {
+        raw_rel
+    };
     let (transport, engine) = {
         let guard = state.active_session.lock().await;
         let active = guard

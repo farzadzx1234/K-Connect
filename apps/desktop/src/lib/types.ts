@@ -31,6 +31,21 @@ export interface ServerProfile {
   last_rtt_ms: number | null;
 }
 
+export type ServerConnectionState =
+  | "no_server"
+  | "connecting"
+  | "connected"
+  | "reconnecting"
+  | "disconnected";
+
+export interface ServerConnectionStatus {
+  server_id: string | null;
+  server_name: string | null;
+  state: ServerConnectionState;
+  rtt_ms: number | null;
+  detail: string | null;
+}
+
 export interface ServerTestResult {
   server_id: string;
   rtt_ms: number;

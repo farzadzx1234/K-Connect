@@ -238,7 +238,7 @@ export function SettingsView({
                 id="set-bitrate"
                 type="number"
                 min={500}
-                max={30000}
+                max={40000}
                 step={500}
                 className="matte-input mono"
                 value={draft.max_bitrate_kbps}

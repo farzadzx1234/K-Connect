@@ -11,6 +11,7 @@ import type {
   LocalDeskInfo,
   PermissionProfile,
   SafetyNumber,
+  ServerConnectionStatus,
   ServerProfile,
   ServerTestResult,
   ServiceStatus,
@@ -78,6 +79,19 @@ export const desktopApi = {
   async listServers(): Promise<ServerProfile[]> {
     if (!isTauriRuntime()) return [];
     return callTauri("list_servers");
+  },
+
+  async getServerStatus(): Promise<ServerConnectionStatus> {
+    if (!isTauriRuntime()) {
+      return {
+        server_id: null,
+        server_name: null,
+        state: "no_server",
+        rtt_ms: null,
+        detail: null,
+      };
+    }
+    return callTauri("get_server_status");
   },
 
   addServerFromUri(uri: string): Promise<ServerProfile> {
@@ -298,6 +312,7 @@ export const desktopApi = {
     onTofuKeyChanged?: (payload: TofuKeyChangedPayload) => void;
     onLanPeers?: (peers: LanPeer[]) => void;
     onKeyboardGrabChanged?: (payload: { enabled: boolean; reason?: string }) => void;
+    onServerStatus?: (status: ServerConnectionStatus) => void;
   }): Promise<() => void> {
     if (!isTauriRuntime()) return () => {};
     const unlisteners: UnlistenFn[] = [];
@@ -334,6 +349,13 @@ export const desktopApi = {
         await listen<{ enabled: boolean; reason?: string }>(
           "kconnect://keyboard-grab-changed",
           (e) => handlers.onKeyboardGrabChanged?.(e.payload)
+        )
+      );
+    }
+    if (handlers.onServerStatus) {
+      unlisteners.push(
+        await listen<ServerConnectionStatus>("kconnect://server-status", (e) =>
+          handlers.onServerStatus?.(e.payload)
         )
       );
     }

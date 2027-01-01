@@ -11,10 +11,11 @@ import {
 } from "lucide-react";
 import { useState, type FormEvent } from "react";
 import { useI18n } from "../lib/i18n";
-import type { ServerProfile, ServerTestResult } from "../lib/types";
+import type { ServerConnectionStatus, ServerProfile, ServerTestResult } from "../lib/types";
 
 interface ServersViewProps {
   servers: ServerProfile[];
+  serverStatus: ServerConnectionStatus;
   onAddUri: (uri: string) => Promise<void>;
   onAddManual: (args: {
     name: string;
@@ -32,6 +33,7 @@ interface ServersViewProps {
 
 export function ServersView({
   servers,
+  serverStatus,
   onAddUri,
   onAddManual,
   onRemove,
@@ -293,12 +295,35 @@ export function ServersView({
                   <div>
                     <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
                       <h3 className="title-2">{srv.name}</h3>
-                      {srv.is_active && (
-                        <span className="status-pill status-green">
-                          <CheckCircle2 size={13} aria-hidden="true" />
-                          <span>{t.activeServerBadge}</span>
-                        </span>
-                      )}
+                      {srv.is_active && (() => {
+                        const liveState =
+                          serverStatus.server_id === srv.id ? serverStatus.state : "disconnected";
+                        if (liveState === "connected") {
+                          return (
+                            <span className="status-pill status-green">
+                              <CheckCircle2 size={13} aria-hidden="true" />
+                              <span>{isFa ? "متصل" : "Connected"}</span>
+                            </span>
+                          );
+                        }
+                        if (liveState === "connecting" || liveState === "reconnecting") {
+                          return (
+                            <span className="status-pill status-orange">
+                              <Activity size={13} aria-hidden="true" />
+                              <span>{isFa ? "در حال اتصال…" : "Connecting…"}</span>
+                            </span>
+                          );
+                        }
+                        return (
+                          <span
+                            className="status-pill status-red"
+                            title={serverStatus.detail ?? undefined}
+                          >
+                            <ShieldAlert size={13} aria-hidden="true" />
+                            <span>{isFa ? "سرور قطع است" : "Offline"}</span>
+                          </span>
+                        );
+                      })()}
                       <span className="status-pill status-blue">
                         <ShieldCheck size={13} aria-hidden="true" />
                         <span>{srv.mode === "private" ? t.privateTokenBadge : t.openModeBadge}</span>
@@ -310,6 +335,14 @@ export function ServersView({
                         </span>
                       )}
                     </div>
+                    {srv.is_active &&
+                      serverStatus.server_id === srv.id &&
+                      serverStatus.state === "disconnected" &&
+                      serverStatus.detail && (
+                        <div className="secondary-text" style={{ color: "var(--status-red-fg)", marginTop: 4, fontSize: 11.5 }}>
+                          {serverStatus.detail}
+                        </div>
+                      )}
                     <div className="secondary-text mono" style={{ marginTop: 6 }}>
                       {srv.host}:{srv.port} · {isFa ? "کلید:" : "SPK:"} {srv.spk_b64u.slice(0, 14)}…
                     </div>

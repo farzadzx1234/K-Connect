@@ -19,6 +19,7 @@ import type {
   NavTab,
   PermissionProfile,
   SafetyNumber,
+  ServerConnectionStatus,
   ServerProfile,
   ServiceStatus,
   SessionState,
@@ -145,6 +146,13 @@ export function App() {
     pqc_algorithms: "X25519+ML-KEM-768 / Ed25519+ML-DSA-65",
   });
   const [servers, setServers] = useState<ServerProfile[]>([]);
+  const [serverStatus, setServerStatus] = useState<ServerConnectionStatus>({
+    server_id: null,
+    server_name: null,
+    state: "no_server",
+    rtt_ms: null,
+    detail: null,
+  });
   const [lanPeers, setLanPeers] = useState<LanPeer[]>([]);
   const [addressBook, setAddressBook] = useState<AddressBookEntry[]>([]);
   const [settings, setSettings] = useState<AppSettings>({
@@ -298,9 +306,10 @@ export function App() {
 
   const refreshAll = useCallback(async () => {
     try {
-      const [desk, srv, lan, ab, st, svc, sess, fw] = await Promise.all([
+      const [desk, srv, srvStatus, lan, ab, st, svc, sess, fw] = await Promise.all([
         desktopApi.getLocalDeskInfo(),
         desktopApi.listServers(),
+        desktopApi.getServerStatus().catch(() => null),
         desktopApi.listLanPeers(),
         desktopApi.listAddressBook(),
         desktopApi.getSettings(),
@@ -310,6 +319,9 @@ export function App() {
       ]);
       setDeskInfo(desk);
       setServers(srv);
+      if (srvStatus) {
+        setServerStatus(srvStatus);
+      }
       setLanPeers(lan);
       setAddressBook(ab);
       setSettings(st);
@@ -397,6 +409,7 @@ export function App() {
         onIncomingSession: (payload) => setIncomingModal(payload),
         onTofuKeyChanged: (payload) => setTofuModal(payload),
         onLanPeers: (peers) => setLanPeers(peers),
+        onServerStatus: (status) => setServerStatus(status),
       })
       .then((fn) => {
         unsub = fn;
@@ -540,6 +553,7 @@ export function App() {
           serverCount={servers.length}
           session={session}
           activeServer={activeServer}
+          serverStatus={serverStatus}
           connecting={connecting}
           theme={theme}
           addressInputRef={addressInputRef}
@@ -683,6 +697,7 @@ export function App() {
             {activeTab === "servers" && (
               <ServersView
                 servers={servers}
+                serverStatus={serverStatus}
                 onAddUri={async (uri) => {
                   await desktopApi.addServerFromUri(uri);
                   setServers(await desktopApi.listServers());

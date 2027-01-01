@@ -55,10 +55,14 @@ type HostToggleKey =
   | "tcp_tunnel";
 
 const H264_PROBE_CODECS = [
+  "avc1.640033",
+  "avc1.64002A",
+  "avc1.640028",
+  "avc1.4D4033",
+  "avc1.4D4028",
+  "avc1.42E033",
   "avc1.42E028",
   "avc1.420028",
-  "avc1.4D4028",
-  "avc1.640028",
   "avc1.42E01F",
 ];
 
@@ -129,12 +133,12 @@ function SessionFpsInline({
     return () => window.clearInterval(timer);
   }, [isController, statsRef]);
 
-  const shownFps = isController && display.fps > 0 ? display.fps : 60;
-  return (
+  const shownFps = isController ? display.fps : 0;
+  return shownFps > 0 ? (
     <span className="ltr-num" style={{ color: "var(--label-2)" }}>
       · {shownFps} {fpsUnit}
     </span>
-  );
+  ) : null;
 }
 
 interface WebGlYuvRenderer {
@@ -488,6 +492,9 @@ export function SessionViewport({
   const moreTriggerRef = useRef<HTMLButtonElement | null>(null);
 
   const [useWebglYuv, setUseWebglYuv] = useState(false);
+  const [sharpStillVisible, setSharpStillVisible] = useState(false);
+  const sharpStillVisibleRef = useRef(false);
+  const frameGenRef = useRef(0);
   const [overlay, setOverlay] = useState<"files" | "chat" | "whiteboard" | "tunnels" | null>(null);
   const [recording, setRecording] = useState(false);
   const [hasFrame, setHasFrame] = useState(false);
@@ -611,6 +618,8 @@ export function SessionViewport({
     waitingForKeyframeRef.current = true;
     fallbackTriggeredRef.current = false;
     hasFrameRef.current = false;
+    sharpStillVisibleRef.current = false;
+    setSharpStillVisible(false);
     fpsCounterRef.current = { frames: 0, lastSampleAt: performance.now(), codec: null };
     setHasFrame(false);
     setUseWebglYuv(false);
@@ -622,6 +631,13 @@ export function SessionViewport({
       }
       fpsCounterRef.current.frames += 1;
       fpsCounterRef.current.codec = codec;
+    };
+
+    const showSharpStill = (visible: boolean) => {
+      if (sharpStillVisibleRef.current !== visible) {
+        sharpStillVisibleRef.current = visible;
+        setSharpStillVisible(visible);
+      }
     };
 
     const get2dContext = (canvas: HTMLCanvasElement): CanvasRenderingContext2D | null => {
@@ -651,8 +667,40 @@ export function SessionViewport({
       if (width === 0 || height === 0) return;
 
       const planes = new Uint8Array(packet, 12);
+      frameGenRef.current += 1;
+      showSharpStill(false);
       renderer.drawI420(width, height, planes);
       markFrameRendered("YUV");
+    };
+
+    const drawPngStillPacket = (packet: ArrayBuffer) => {
+      if (disposed || packet.byteLength <= 12) return;
+      const myGen = ++frameGenRef.current;
+      const pngBytes = packet.slice(12);
+      const blob = new Blob([pngBytes], { type: "image/png" });
+      void createImageBitmap(blob)
+        .then((bmp) => {
+          try {
+            if (disposed || frameGenRef.current !== myGen) {
+              return;
+            }
+            const canvas = canvas2dRef.current;
+            if (!canvas) return;
+            if (canvas.width !== bmp.width || canvas.height !== bmp.height) {
+              canvas.width = bmp.width;
+              canvas.height = bmp.height;
+            }
+            const ctx = get2dContext(canvas);
+            if (ctx) {
+              ctx.drawImage(bmp, 0, 0);
+              showSharpStill(true);
+              markFrameRendered("YUV");
+            }
+          } finally {
+            bmp.close();
+          }
+        })
+        .catch(() => {});
     };
 
     const drawRgbaPacket = (packet: ArrayBuffer) => {
@@ -749,6 +797,8 @@ export function SessionViewport({
             }
             const ctx = get2dContext(canvas);
             if (ctx) {
+              frameGenRef.current += 1;
+              showSharpStill(false);
               ctx.drawImage(videoFrame, 0, 0);
               markFrameRendered("H264");
             }
@@ -961,6 +1011,16 @@ export function SessionViewport({
           drawYuvPacket(packet);
           return;
         }
+
+        const isKcpn =
+          magic[0] === 0x4b &&
+          magic[1] === 0x43 &&
+          magic[2] === 0x50 &&
+          magic[3] === 0x4e;
+        if (isKcpn) {
+          drawPngStillPacket(packet);
+          return;
+        }
       }
 
       drawRgbaPacket(packet);
@@ -1079,7 +1139,7 @@ export function SessionViewport({
     grabPausedByEscapeRef.current = false;
     setGrabPausedByEscape(false);
 
-    if (!canSendInput) {
+    if (!canSendInput || overlay !== null || permPopoverOpen || morePopoverOpen) {
       nativeGrabActiveRef.current = false;
       syncGrabRef.current = null;
       void desktopApi.setKeyboardGrab(false).catch(() => {});
@@ -1257,12 +1317,12 @@ export function SessionViewport({
       window.removeEventListener("mouseup", onWindowMouseUp, true);
       window.removeEventListener("blur", onBlur);
     };
-  }, [canSendInput, session.session_id_hex, useWebglYuv]);
+  }, [canSendInput, session.session_id_hex, useWebglYuv, overlay, permPopoverOpen, morePopoverOpen]);
 
   const handleMouseMove = (e: MouseEvent<HTMLCanvasElement>) => {
     if (!canSendInput) return;
     const now = performance.now();
-    const minIntervalMs = (session.session_rtt_ms ?? 999) < 35 ? 16 : 25;
+    const minIntervalMs = (session.session_rtt_ms ?? 999) < 40 ? 8 : 14;
     if (now - lastMoveSentAtRef.current < minIntervalMs) return;
     lastMoveSentAtRef.current = now;
     const { x, y } = normalizedCoords(e);
@@ -1282,6 +1342,16 @@ export function SessionViewport({
     if (grabPausedByEscapeRef.current) {
       syncGrabRef.current?.(true, true);
     }
+    const { x, y } = normalizedCoords(e);
+    lastMoveSentAtRef.current = performance.now();
+    void desktopApi
+      .sendInputEvent({
+        kind: "mouse_move",
+        x_norm: x,
+        y_norm: y,
+        monitor_id: session.selected_monitor_id,
+      })
+      .catch(() => {});
     const btn = mapMouseButton(e.button);
     heldButtonsRef.current.add(btn);
     void desktopApi
@@ -1295,6 +1365,16 @@ export function SessionViewport({
 
   const handleMouseUp = (e: MouseEvent<HTMLCanvasElement>) => {
     if (!canSendInput) return;
+    const { x, y } = normalizedCoords(e);
+    lastMoveSentAtRef.current = performance.now();
+    void desktopApi
+      .sendInputEvent({
+        kind: "mouse_move",
+        x_norm: x,
+        y_norm: y,
+        monitor_id: session.selected_monitor_id,
+      })
+      .catch(() => {});
     const btn = mapMouseButton(e.button);
     heldButtonsRef.current.delete(btn);
     void desktopApi
@@ -1500,12 +1580,12 @@ export function SessionViewport({
               </button>
             )}
 
-            {/* Lock: Host-authoritative permissions popover trigger on Host; read-only privacy indicator on Controller */}
+            {/* Permissions popover trigger on Host; read-only privacy indicator on Controller */}
             {!session.is_controller ? (
               <button
                 ref={permTriggerRef}
                 type="button"
-                className={`kc-pill-btn${permPopoverOpen || effectivePerms.privacy_screen ? " is-active" : ""}`}
+                className={`kc-pill-btn${permPopoverOpen || effectivePerms.full_drive_access ? " is-active" : ""}`}
                 aria-expanded={permPopoverOpen}
                 aria-haspopup="dialog"
                 onClick={() => {
@@ -1513,8 +1593,8 @@ export function SessionViewport({
                   setPermPopoverOpen((v) => !v);
                 }}
               >
-                <Lock size={13} aria-hidden="true" />
-                <span>{t.privacy}</span>
+                <ShieldCheck size={13} aria-hidden="true" />
+                <span>{t.permissionsTitle}</span>
               </button>
             ) : (
               <span
@@ -1762,8 +1842,8 @@ export function SessionViewport({
       <div className="session-canvas-wrap">
         {session.is_controller ? (
           <>
-            <canvas ref={canvas2dRef} {...renderCanvasProps(!useWebglYuv)} />
-            <canvas ref={canvasGlRef} {...renderCanvasProps(useWebglYuv)} />
+            <canvas ref={canvas2dRef} {...renderCanvasProps(!useWebglYuv || sharpStillVisible)} />
+            <canvas ref={canvasGlRef} {...renderCanvasProps(useWebglYuv && !sharpStillVisible)} />
             {(!hasFrame || !effectivePerms.view_screen) && (
               <div
                 className="matte-card"

@@ -19,6 +19,7 @@ openh264.workspace = true
 wasapi.workspace = true
 cpal.workspace = true
 rusty-opus.workspace = true
+png = "0.18.1"
 windows = { workspace = true, features = [
     "Win32_Foundation",
     "Win32_Graphics_Gdi",

@@ -156,6 +156,13 @@ pub async fn list_servers(
 }
 
 #[tauri::command]
+pub async fn get_server_status(
+    state: State<'_, Arc<DesktopAppState>>,
+) -> Result<crate::state::ServerConnectionStatusDto, String> {
+    Ok(state.server_status.lock().await.clone())
+}
+
+#[tauri::command]
 pub async fn add_server_from_uri(
     state: State<'_, Arc<DesktopAppState>>,
     app: AppHandle,

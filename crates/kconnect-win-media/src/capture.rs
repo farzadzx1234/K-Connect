@@ -118,6 +118,7 @@ mod imp {
     pub enum LatestFrameWait {
         Frame(RawBgraFrame),
         Woken,
+        Timeout,
         Closed,
     }
 
@@ -183,6 +184,44 @@ mod imp {
                     return LatestFrameWait::Woken;
                 }
                 guard = self.cv.wait(guard).unwrap_or_else(|e| e.into_inner());
+            }
+        }
+
+        /// Block until a frame arrives, [`Self::wake`] is called, `timeout` elapses, or the slot is closed.
+        pub fn wait_or_take_timeout(
+            &self,
+            last_wake_seq: &mut u64,
+            timeout: Duration,
+        ) -> LatestFrameWait {
+            let deadline = Instant::now() + timeout;
+            let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            loop {
+                if let Some(frame) = guard.frame.take() {
+                    return LatestFrameWait::Frame(frame);
+                }
+                if guard.closed {
+                    return LatestFrameWait::Closed;
+                }
+                if guard.wake_seq != *last_wake_seq {
+                    *last_wake_seq = guard.wake_seq;
+                    return LatestFrameWait::Woken;
+                }
+                let now = Instant::now();
+                if now >= deadline {
+                    return LatestFrameWait::Timeout;
+                }
+                let (next_guard, wait_res) = self
+                    .cv
+                    .wait_timeout(guard, deadline - now)
+                    .unwrap_or_else(|e| e.into_inner());
+                guard = next_guard;
+                if wait_res.timed_out()
+                    && guard.frame.is_none()
+                    && !guard.closed
+                    && guard.wake_seq == *last_wake_seq
+                {
+                    return LatestFrameWait::Timeout;
+                }
             }
         }
 
@@ -546,6 +585,7 @@ mod imp {
                     let mut skipped_empty_count: u32 = 0;
                     let mut active_mon_info: Option<MonitorInfo> = None;
                     let mut sent_any_frame = false;
+                    let mut sent_preview_frame = false;
                     let mut use_gdi_fallback = false;
                     let mut dxgi_started_at = Instant::now();
 
@@ -559,6 +599,8 @@ mod imp {
                             use_gdi_fallback = false;
                             dxgi_fail_count = 0;
                             skipped_empty_count = 0;
+                            sent_any_frame = false;
+                            sent_preview_frame = false;
                             active_mon_id = desired_mon_id;
                             dxgi_started_at = Instant::now();
                         }
@@ -668,7 +710,35 @@ mod imp {
                         }
 
                         // If DXGI opened successfully on a hybrid-GPU laptop but hasn't produced a single frame
-                        // within 1.2s, switch to GDI BitBlt fallback immediately instead of staying black.
+                        // within 350ms, push ONE immediate GDI preview frame so the controller sees the desktop
+                        // right away, while still letting DXGI warm up to 1.2s before permanent GDI fallback.
+                        if !sent_any_frame
+                            && !sent_preview_frame
+                            && dxgi_started_at.elapsed() > Duration::from_millis(350)
+                        {
+                            sent_preview_frame = true;
+                            if let Some(ref minfo) = active_mon_info {
+                                let mut out_buf = pool.pop().unwrap_or_default();
+                                if let Ok((w, h)) = gdi_cache.capture(minfo, &mut out_buf) {
+                                    let raw = RawBgraFrame {
+                                        monitor_id: active_mon_id,
+                                        width: w,
+                                        height: h,
+                                        stride: w * 4,
+                                        timestamp_us: start.elapsed().as_micros() as u64,
+                                        bgra: out_buf,
+                                    };
+                                    if !frame_sink.send(raw, &mut pool) {
+                                        break;
+                                    }
+                                } else {
+                                    out_buf.clear();
+                                    if pool.len() < FRAME_POOL_CAPACITY {
+                                        pool.push(out_buf);
+                                    }
+                                }
+                            }
+                        }
                         if !sent_any_frame && dxgi_started_at.elapsed() > Duration::from_millis(1200) {
                             tracing::warn!(monitor_id = active_mon_id, "DXGI produced 0 frames after 1.2s; switching to GDI BitBlt fallback");
                             dup_opt = None;

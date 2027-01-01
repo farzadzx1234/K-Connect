@@ -7,23 +7,25 @@ mod imp {
     use kconnect_core::{CoreError, EncodedVideoFrame};
     use windows::Win32::Media::MediaFoundation::{
         CODECAPI_AVEncCommonMaxBitRate, CODECAPI_AVEncCommonMeanBitRate,
-        CODECAPI_AVEncCommonRateControlMode, CODECAPI_AVEncMPVDefaultBPictureCount,
-        CODECAPI_AVEncMPVGOPSize, CODECAPI_AVEncVideoForceKeyFrame, CODECAPI_AVLowLatencyMode,
-        ICodecAPI, IMFActivate, IMFMediaBuffer, IMFMediaEventGenerator, IMFMediaType, IMFSample,
-        IMFTransform, MEDIA_EVENT_GENERATOR_GET_EVENT_FLAGS, METransformHaveOutput,
-        METransformNeedInput, MFT_CATEGORY_VIDEO_ENCODER, MFT_ENUM_FLAG_ASYNCMFT,
-        MFT_ENUM_FLAG_HARDWARE, MFT_ENUM_FLAG_SORTANDFILTER, MFT_MESSAGE_COMMAND_FLUSH,
-        MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, MFT_MESSAGE_NOTIFY_END_OF_STREAM,
-        MFT_MESSAGE_NOTIFY_START_OF_STREAM, MFT_OUTPUT_DATA_BUFFER,
-        MFT_OUTPUT_STREAM_PROVIDES_SAMPLES, MFT_REGISTER_TYPE_INFO, MFCreateMediaType,
-        MFCreateMemoryBuffer, MFCreateSample, MFMediaType_Video, MFNominalRange_16_235,
-        MFSampleExtension_CleanPoint, MFShutdown, MFStartup, MFTEnumEx, MFVideoFormat_H264,
-        MFVideoFormat_NV12, MFVideoInterlace_Progressive, MFVideoTransferMatrix_BT601,
-        MF_E_TRANSFORM_NEED_MORE_INPUT, MF_MT_AVG_BITRATE, MF_MT_DEFAULT_STRIDE,
-        MF_MT_FRAME_RATE, MF_MT_FRAME_SIZE, MF_MT_INTERLACE_MODE, MF_MT_MAJOR_TYPE,
-        MF_MT_MPEG2_PROFILE, MF_MT_SUBTYPE, MF_MT_VIDEO_NOMINAL_RANGE, MF_MT_YUV_MATRIX,
-        MF_TRANSFORM_ASYNC_UNLOCK, MF_VERSION, eAVEncCommonRateControlMode_LowDelayVBR,
-        eAVEncH264VProfile_Base,
+        CODECAPI_AVEncCommonQuality, CODECAPI_AVEncCommonRateControlMode,
+        CODECAPI_AVEncMPVDefaultBPictureCount, CODECAPI_AVEncMPVGOPSize,
+        CODECAPI_AVEncVideoForceKeyFrame, CODECAPI_AVEncVideoMaxQP, CODECAPI_AVEncVideoMinQP,
+        CODECAPI_AVLowLatencyMode, ICodecAPI, IMFActivate, IMFMediaBuffer, IMFMediaEventGenerator,
+        IMFMediaType, IMFSample, IMFTransform, MEDIA_EVENT_GENERATOR_GET_EVENT_FLAGS,
+        METransformHaveOutput, METransformNeedInput, MFT_CATEGORY_VIDEO_ENCODER,
+        MFT_ENUM_FLAG_ASYNCMFT, MFT_ENUM_FLAG_HARDWARE, MFT_ENUM_FLAG_SORTANDFILTER,
+        MFT_MESSAGE_COMMAND_FLUSH, MFT_MESSAGE_NOTIFY_BEGIN_STREAMING,
+        MFT_MESSAGE_NOTIFY_END_OF_STREAM, MFT_MESSAGE_NOTIFY_START_OF_STREAM,
+        MFT_OUTPUT_DATA_BUFFER, MFT_OUTPUT_STREAM_PROVIDES_SAMPLES, MFT_REGISTER_TYPE_INFO,
+        MFCreateMediaType, MFCreateMemoryBuffer, MFCreateSample, MFMediaType_Video,
+        MFNominalRange_16_235, MFSampleExtension_CleanPoint, MFShutdown, MFStartup, MFTEnumEx,
+        MFVideoFormat_H264, MFVideoFormat_NV12, MFVideoInterlace_Progressive,
+        MFVideoTransferMatrix_BT601, MF_E_TRANSFORM_NEED_MORE_INPUT, MF_MT_AVG_BITRATE,
+        MF_MT_DEFAULT_STRIDE, MF_MT_FRAME_RATE, MF_MT_FRAME_SIZE, MF_MT_INTERLACE_MODE,
+        MF_MT_MAJOR_TYPE, MF_MT_MPEG2_PROFILE, MF_MT_SUBTYPE, MF_MT_VIDEO_NOMINAL_RANGE,
+        MF_MT_YUV_MATRIX, MF_TRANSFORM_ASYNC_UNLOCK, MF_VERSION,
+        eAVEncCommonRateControlMode_LowDelayVBR, eAVEncH264VProfile_Base,
+        eAVEncH264VProfile_High, eAVEncH264VProfile_Main,
     };
     use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx, CoTaskMemFree};
     use windows::Win32::System::Variant::VARIANT;
@@ -286,7 +288,7 @@ mod imp {
             if w < 16 || h < 16 {
                 return Err(CoreError::Provider("MF HW H264 dimensions too small".into()));
             }
-            let clamped_kbps = bitrate_kbps.clamp(400, 30_000);
+            let clamped_kbps = bitrate_kbps.clamp(400, 40_000);
             let clamped_fps = fps.clamp(10, 60);
 
             unsafe {
@@ -412,42 +414,72 @@ mod imp {
                     let v_rc = VARIANT::from(eAVEncCommonRateControlMode_LowDelayVBR.0 as u32);
                     let _ = api.SetValue(&CODECAPI_AVEncCommonRateControlMode, &v_rc);
                     let mean_bps = bitrate_kbps.saturating_mul(1000);
-                    let max_bps = bitrate_kbps.saturating_mul(1500).min(35_000_000);
+                    let max_bps = bitrate_kbps.saturating_mul(1500).min(50_000_000);
                     let v_mean = VARIANT::from(mean_bps);
                     let _ = api.SetValue(&CODECAPI_AVEncCommonMeanBitRate, &v_mean);
                     let v_max = VARIANT::from(max_bps);
                     let _ = api.SetValue(&CODECAPI_AVEncCommonMaxBitRate, &v_max);
-                    let v_gop = VARIANT::from(u32::from(fps) * 2);
+                    // Long GOP (10s) eliminates periodic IDR spikes; loss/scene recovery uses force_keyframe.
+                    let v_gop = VARIANT::from(u32::from(fps) * 10);
                     let _ = api.SetValue(&CODECAPI_AVEncMPVGOPSize, &v_gop);
+                    let quality = if bitrate_kbps >= 10_000 { 88u32 } else { 78u32 };
+                    let v_q = VARIANT::from(quality);
+                    let _ = api.SetValue(&CODECAPI_AVEncCommonQuality, &v_q);
+                    let v_min_qp = VARIANT::from(8u32);
+                    let _ = api.SetValue(&CODECAPI_AVEncVideoMinQP, &v_min_qp);
+                    let max_qp = if bitrate_kbps >= 10_000 { 20u32 } else { 24u32 };
+                    let v_max_qp = VARIANT::from(max_qp);
+                    let _ = api.SetValue(&CODECAPI_AVEncVideoMaxQP, &v_max_qp);
                 }
 
-                // Configure H.264 Baseline output media type
-                let out_type: IMFMediaType = MFCreateMediaType()
-                    .map_err(|e| CoreError::Provider(format!("MFCreateMediaType out failed: {e}")))?;
-                out_type
-                    .SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)
-                    .map_err(|e| CoreError::Provider(e.to_string()))?;
-                out_type
-                    .SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_H264)
-                    .map_err(|e| CoreError::Provider(e.to_string()))?;
-                out_type
-                    .SetUINT32(&MF_MT_AVG_BITRATE, bitrate_kbps.saturating_mul(1000))
-                    .map_err(|e| CoreError::Provider(e.to_string()))?;
-                out_type
-                    .SetUINT64(&MF_MT_FRAME_SIZE, pack_u32_pair(w, h))
-                    .map_err(|e| CoreError::Provider(e.to_string()))?;
-                out_type
-                    .SetUINT64(&MF_MT_FRAME_RATE, pack_u32_pair(u32::from(fps), 1))
-                    .map_err(|e| CoreError::Provider(e.to_string()))?;
-                out_type
-                    .SetUINT32(&MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive.0 as u32)
-                    .map_err(|e| CoreError::Provider(e.to_string()))?;
-                let _ = out_type.SetUINT32(&MF_MT_MPEG2_PROFILE, eAVEncH264VProfile_Base.0 as u32);
-                let _ = out_type.SetUINT32(&MF_MT_YUV_MATRIX, MFVideoTransferMatrix_BT601.0 as u32);
-                let _ = out_type.SetUINT32(&MF_MT_VIDEO_NOMINAL_RANGE, MFNominalRange_16_235.0 as u32);
+                // Prefer H.264 High Profile (CABAC + 8x8dct for sharper text/UI edges), falling back to Main then Base.
+                let mut selected_profile = eAVEncH264VProfile_High;
+                let mut out_set_err = None;
+                for profile in [
+                    eAVEncH264VProfile_High,
+                    eAVEncH264VProfile_Main,
+                    eAVEncH264VProfile_Base,
+                ] {
+                    let out_type: IMFMediaType = MFCreateMediaType().map_err(|e| {
+                        CoreError::Provider(format!("MFCreateMediaType out failed: {e}"))
+                    })?;
+                    out_type
+                        .SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)
+                        .map_err(|e| CoreError::Provider(e.to_string()))?;
+                    out_type
+                        .SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_H264)
+                        .map_err(|e| CoreError::Provider(e.to_string()))?;
+                    out_type
+                        .SetUINT32(&MF_MT_AVG_BITRATE, bitrate_kbps.saturating_mul(1000))
+                        .map_err(|e| CoreError::Provider(e.to_string()))?;
+                    out_type
+                        .SetUINT64(&MF_MT_FRAME_SIZE, pack_u32_pair(w, h))
+                        .map_err(|e| CoreError::Provider(e.to_string()))?;
+                    out_type
+                        .SetUINT64(&MF_MT_FRAME_RATE, pack_u32_pair(u32::from(fps), 1))
+                        .map_err(|e| CoreError::Provider(e.to_string()))?;
+                    out_type
+                        .SetUINT32(&MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive.0 as u32)
+                        .map_err(|e| CoreError::Provider(e.to_string()))?;
+                    let _ = out_type.SetUINT32(&MF_MT_MPEG2_PROFILE, profile.0 as u32);
+                    let _ = out_type.SetUINT32(&MF_MT_YUV_MATRIX, MFVideoTransferMatrix_BT601.0 as u32);
+                    let _ = out_type.SetUINT32(&MF_MT_VIDEO_NOMINAL_RANGE, MFNominalRange_16_235.0 as u32);
 
-                mft.SetOutputType(output_stream_id, &out_type, 0)
-                    .map_err(|e| CoreError::Provider(format!("MF SetOutputType(H264) failed: {e}")))?;
+                    match mft.SetOutputType(output_stream_id, &out_type, 0) {
+                        Ok(()) => {
+                            selected_profile = profile;
+                            out_set_err = None;
+                            break;
+                        }
+                        Err(e) => {
+                            out_set_err = Some(e);
+                        }
+                    }
+                }
+                if let Some(e) = out_set_err {
+                    return Err(CoreError::Provider(format!("MF SetOutputType(H264) failed: {e}")));
+                }
+                let _ = selected_profile;
 
                 // Configure NV12 input media type (universally supported by AMD/NVIDIA/Intel HW MFTs)
                 let in_type: IMFMediaType = MFCreateMediaType()
@@ -542,18 +574,24 @@ mod imp {
         }
 
         pub fn reconfigure_bitrate(&mut self, kbps: u32, fps: u8) -> Result<(), CoreError> {
-            let target_kbps = kbps.clamp(400, 30_000);
+            let target_kbps = kbps.clamp(400, 40_000);
             let target_fps = fps.clamp(10, 60);
             if let Some(api) = self.codec_api.as_ref() {
                 unsafe {
                     let mean_bps = target_kbps.saturating_mul(1000);
-                    let max_bps = target_kbps.saturating_mul(1500).min(35_000_000);
+                    let max_bps = target_kbps.saturating_mul(1500).min(50_000_000);
                     let v_mean = VARIANT::from(mean_bps);
                     let _ = api.SetValue(&CODECAPI_AVEncCommonMeanBitRate, &v_mean);
                     let v_max = VARIANT::from(max_bps);
                     let _ = api.SetValue(&CODECAPI_AVEncCommonMaxBitRate, &v_max);
+                    let quality = if target_kbps >= 10_000 { 88u32 } else { 78u32 };
+                    let v_q = VARIANT::from(quality);
+                    let _ = api.SetValue(&CODECAPI_AVEncCommonQuality, &v_q);
+                    let max_qp = if target_kbps >= 10_000 { 20u32 } else { 24u32 };
+                    let v_max_qp = VARIANT::from(max_qp);
+                    let _ = api.SetValue(&CODECAPI_AVEncVideoMaxQP, &v_max_qp);
                     if target_fps != self.fps {
-                        let v_gop = VARIANT::from(u32::from(target_fps) * 2);
+                        let v_gop = VARIANT::from(u32::from(target_fps) * 10);
                         let _ = api.SetValue(&CODECAPI_AVEncMPVGOPSize, &v_gop);
                     }
                 }

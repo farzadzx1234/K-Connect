@@ -66,6 +66,28 @@ pub struct ServerProfileDto {
     pub last_rtt_ms: Option<u32>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ServerConnectionStatusDto {
+    pub server_id: Option<String>,
+    pub server_name: Option<String>,
+    /// One of `"no_server"`, `"connecting"`, `"connected"`, `"reconnecting"`, `"disconnected"`.
+    pub state: String,
+    pub rtt_ms: Option<u32>,
+    pub detail: Option<String>,
+}
+
+impl Default for ServerConnectionStatusDto {
+    fn default() -> Self {
+        Self {
+            server_id: None,
+            server_name: None,
+            state: "no_server".to_string(),
+            rtt_ms: None,
+            detail: None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ServerTestResultDto {
     pub server_id: String,
@@ -297,6 +319,7 @@ pub struct DesktopAppState {
     pub recorder: Arc<Mutex<Option<Mp4Recorder>>>,
     pub tunnels: Arc<Mutex<TcpTunnelManager>>,
     pub clipboard_sync: Arc<Mutex<ClipboardSync>>,
+    pub server_status: Arc<Mutex<ServerConnectionStatusDto>>,
     pub features: Arc<crate::commands_features::FeatureHub>,
 }
 
@@ -376,8 +399,28 @@ impl DesktopAppState {
             recorder: Arc::new(Mutex::new(None)),
             tunnels: Arc::new(Mutex::new(TcpTunnelManager::new(allow_private_tunnels))),
             clipboard_sync: Arc::new(Mutex::new(ClipboardSync::new())),
+            server_status: Arc::new(Mutex::new(ServerConnectionStatusDto::default())),
             features: Arc::new(crate::commands_features::FeatureHub::new()),
         }))
+    }
+
+    pub async fn update_server_status(
+        &self,
+        app: Option<&AppHandle>,
+        next: ServerConnectionStatusDto,
+    ) {
+        let changed = {
+            let mut guard = self.server_status.lock().await;
+            if *guard != next {
+                *guard = next.clone();
+                true
+            } else {
+                false
+            }
+        };
+        if changed && let Some(ah) = app {
+            let _ = ah.emit("kconnect://server-status", next);
+        }
     }
 
     pub async fn local_desk_info(&self) -> LocalDeskInfoDto {
@@ -623,6 +666,8 @@ impl DesktopAppState {
             srv.active().cloned()
         };
         let Some(profile) = active_profile else {
+            self.update_server_status(app.as_ref(), ServerConnectionStatusDto::default())
+                .await;
             return;
         };
 
@@ -654,12 +699,16 @@ impl DesktopAppState {
             let mut rx_shutdown = shutdown_rx;
             let network_changed_notify = Arc::new(Notify::new());
 
-            // Poll local IPv4 interface candidates every 1.5s to detect VPN toggles / Wi-Fi switches
+            // Poll local IPv4 interface candidates every 1.0s to detect VPN toggles / Wi-Fi drops immediately.
             let net_notify_watcher = Arc::clone(&network_changed_notify);
             let mut net_shutdown_rx = rx_shutdown.clone();
+            let state_net = Arc::clone(&state);
+            let app_net = app.clone();
+            let srv_id_net = profile.id.clone();
+            let srv_name_net = profile.name.clone();
             tokio::spawn(async move {
                 let mut prev_ips = local_ipv4_snapshot();
-                let mut poll = tokio::time::interval(Duration::from_millis(1500));
+                let mut poll = tokio::time::interval(Duration::from_millis(1000));
                 poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
                 loop {
                     tokio::select! {
@@ -670,10 +719,24 @@ impl DesktopAppState {
                         }
                         _ = poll.tick() => {
                             let cur_ips = local_ipv4_snapshot();
-                            if cur_ips != prev_ips {
-                                prev_ips = cur_ips;
+                            if cur_ips.is_empty() && !prev_ips.is_empty() {
+                                state_net
+                                    .update_server_status(
+                                        app_net.as_ref(),
+                                        ServerConnectionStatusDto {
+                                            server_id: Some(srv_id_net.clone()),
+                                            server_name: Some(srv_name_net.clone()),
+                                            state: "disconnected".to_string(),
+                                            rtt_ms: None,
+                                            detail: Some("Network offline".to_string()),
+                                        },
+                                    )
+                                    .await;
+                                net_notify_watcher.notify_one();
+                            } else if cur_ips != prev_ips {
                                 net_notify_watcher.notify_one();
                             }
+                            prev_ips = cur_ips;
                         }
                     }
                 }
@@ -681,6 +744,7 @@ impl DesktopAppState {
 
             const BACKOFF_STEPS_MS: [u64; 5] = [250, 500, 1000, 2000, 5000];
             let mut backoff_idx: usize = 0;
+            let mut had_attempt = false;
 
             loop {
                 is_registered_shared.store(false, Ordering::Release);
@@ -689,6 +753,18 @@ impl DesktopAppState {
                     break;
                 }
                 let Ok(spk) = profile.spk_bytes() else {
+                    state
+                        .update_server_status(
+                            app.as_ref(),
+                            ServerConnectionStatusDto {
+                                server_id: Some(profile.id.clone()),
+                                server_name: Some(profile.name.clone()),
+                                state: "disconnected".to_string(),
+                                rtt_ms: None,
+                                detail: Some("Invalid server public key".to_string()),
+                            },
+                        )
+                        .await;
                     break;
                 };
                 let Ok(tls_cfg) = build_pq_tls_client_config(spk) else {
@@ -698,6 +774,22 @@ impl DesktopAppState {
                     break;
                 };
 
+                state
+                    .update_server_status(
+                        app.as_ref(),
+                        ServerConnectionStatusDto {
+                            server_id: Some(profile.id.clone()),
+                            server_name: Some(profile.name.clone()),
+                            state: if had_attempt { "reconnecting" } else { "connecting" }
+                                .to_string(),
+                            rtt_ms: None,
+                            detail: None,
+                        },
+                    )
+                    .await;
+                had_attempt = true;
+
+                let reg_t0 = Instant::now();
                 let reg_res = connect_and_register_signaling(
                     &profile.host,
                     profile.port,
@@ -716,6 +808,18 @@ impl DesktopAppState {
                     }
                     Err(err) => {
                         warn!(server = %profile.host, err = %err, "Signaling connect/register failed; backing off");
+                        state
+                            .update_server_status(
+                                app.as_ref(),
+                                ServerConnectionStatusDto {
+                                    server_id: Some(profile.id.clone()),
+                                    server_name: Some(profile.name.clone()),
+                                    state: "disconnected".to_string(),
+                                    rtt_ms: None,
+                                    detail: Some(err.to_string()),
+                                },
+                            )
+                            .await;
                         let delay = Duration::from_millis(BACKOFF_STEPS_MS[backoff_idx]);
                         backoff_idx = (backoff_idx + 1).min(BACKOFF_STEPS_MS.len() - 1);
                         tokio::select! {
@@ -729,18 +833,39 @@ impl DesktopAppState {
                     }
                 };
 
+                let reg_rtt_ms = reg_t0.elapsed().as_millis().min(u32::MAX as u128) as u32;
+                {
+                    let mut srv = state.servers.lock().await;
+                    let _ = srv.update_rtt(&profile.id, reg_rtt_ms);
+                }
+                state
+                    .update_server_status(
+                        app.as_ref(),
+                        ServerConnectionStatusDto {
+                            server_id: Some(profile.id.clone()),
+                            server_name: Some(profile.name.clone()),
+                            state: "connected".to_string(),
+                            rtt_ms: Some(reg_rtt_ms),
+                            detail: None,
+                        },
+                    )
+                    .await;
+
                 udp_stun_port_shared.store(udp_stun_port, Ordering::Release);
                 is_registered_shared.store(true, Ordering::Release);
-                info!(server = %profile.host, "Signaling daemon registered over PQ-TLS");
+                info!(server = %profile.host, rtt_ms = reg_rtt_ms, "Signaling daemon registered over PQ-TLS");
 
-                let mut keepalive = tokio::time::interval(Duration::from_secs(8));
+                let mut keepalive = tokio::time::interval(Duration::from_secs(3));
                 keepalive.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
                 keepalive.reset();
-                let mut pong_watchdog = tokio::time::interval(Duration::from_millis(500));
+                let mut pong_watchdog = tokio::time::interval(Duration::from_millis(300));
                 pong_watchdog.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
                 let mut awaiting_pong_since: Option<Instant> = None;
+                let mut keepalive_ping_sent_at: Option<Instant> = None;
+                let mut last_reported_rtt: Option<u32> = Some(reg_rtt_ms);
                 let mut pending_ping_reply: Option<(Instant, oneshot::Sender<Result<u32, String>>)> = None;
                 let mut relay_takeover = false;
+                let mut disconnect_detail: Option<String> = None;
 
                 loop {
                     tokio::select! {
@@ -752,12 +877,14 @@ impl DesktopAppState {
                         }
                         _ = network_changed_notify.notified() => {
                             info!(server = %profile.host, "Network interface changed; dropping stale signaling TLS for immediate takeover reconnect");
+                            disconnect_detail = Some("Network changed".to_string());
                             backoff_idx = 0;
                             break;
                         }
                         _ = pong_watchdog.tick() => {
-                            if awaiting_pong_since.is_some_and(|t| t.elapsed() >= Duration::from_secs(4)) {
-                                warn!(server = %profile.host, "Signaling Pong timeout (4s); tearing down stale TLS transport");
+                            if awaiting_pong_since.is_some_and(|t| t.elapsed() >= Duration::from_millis(2500)) {
+                                warn!(server = %profile.host, "Signaling Pong timeout (2.5s); tearing down stale TLS transport");
+                                disconnect_detail = Some("Server heartbeat timeout".to_string());
                                 backoff_idx = 0;
                                 break;
                             }
@@ -771,6 +898,7 @@ impl DesktopAppState {
                                         awaiting_pong_since = Some(t0);
                                     }
                                 } else {
+                                    disconnect_detail = Some("Ping write failed".to_string());
                                     let _ = reply_tx.send(Err("Ping write failed".into()));
                                     break;
                                 }
@@ -872,28 +1000,58 @@ impl DesktopAppState {
                             }
                         }
                         _ = keepalive.tick() => {
-                            if awaiting_pong_since.is_some_and(|t| t.elapsed() >= Duration::from_secs(4)) {
+                            if awaiting_pong_since.is_some_and(|t| t.elapsed() >= Duration::from_millis(2500)) {
                                 warn!(server = %profile.host, "Signaling Pong overdue on keepalive tick; dropping stale TLS");
+                                disconnect_detail = Some("Server heartbeat timeout".to_string());
                                 backoff_idx = 0;
                                 break;
                             }
+                            let sent_at = Instant::now();
                             if write_signaling_frame(&mut tls, &ServerSignalingMsg::Ping { timestamp_ms: now_unix_ms() }).await.is_err() {
+                                disconnect_detail = Some("Server connection lost".to_string());
                                 break;
                             }
+                            keepalive_ping_sent_at = Some(sent_at);
                             if awaiting_pong_since.is_none() {
-                                awaiting_pong_since = Some(Instant::now());
+                                awaiting_pong_since = Some(sent_at);
                             }
                         }
                         msg_res = read_signaling_frame(&mut tls) => {
-                            let Ok(msg) = msg_res else {
-                                break;
+                            let msg = match msg_res {
+                                Ok(m) => m,
+                                Err(e) => {
+                                    disconnect_detail = Some(format!("Connection closed: {e}"));
+                                    break;
+                                }
                             };
                             match msg {
                                 ServerSignalingMsg::Pong { .. } => {
                                     awaiting_pong_since = None;
-                                    if let Some((t0, tx)) = pending_ping_reply.take() {
+                                    let live_rtt = if let Some((t0, tx)) = pending_ping_reply.take() {
                                         let rtt = t0.elapsed().as_millis().min(u32::MAX as u128) as u32;
                                         let _ = tx.send(Ok(rtt));
+                                        Some(rtt)
+                                    } else {
+                                        keepalive_ping_sent_at
+                                            .take()
+                                            .map(|t0| t0.elapsed().as_millis().min(u32::MAX as u128) as u32)
+                                    };
+                                    if let Some(rtt) = live_rtt
+                                        && last_reported_rtt.is_none_or(|p| p.abs_diff(rtt) >= 5)
+                                    {
+                                        last_reported_rtt = Some(rtt);
+                                        state
+                                            .update_server_status(
+                                                app.as_ref(),
+                                                ServerConnectionStatusDto {
+                                                    server_id: Some(profile.id.clone()),
+                                                    server_name: Some(profile.name.clone()),
+                                                    state: "connected".to_string(),
+                                                    rtt_ms: Some(rtt),
+                                                    detail: None,
+                                                },
+                                            )
+                                            .await;
                                     }
                                 }
                                 ServerSignalingMsg::IncomingConnect {
@@ -1104,6 +1262,20 @@ impl DesktopAppState {
                 }
 
                 is_registered_shared.store(false, Ordering::Release);
+                if !relay_takeover {
+                    state
+                        .update_server_status(
+                            app.as_ref(),
+                            ServerConnectionStatusDto {
+                                server_id: Some(profile.id.clone()),
+                                server_name: Some(profile.name.clone()),
+                                state: "disconnected".to_string(),
+                                rtt_ms: None,
+                                detail: disconnect_detail,
+                            },
+                        )
+                        .await;
+                }
                 if relay_takeover {
                     backoff_idx = 0;
                     // Wait while relay session, pending prompts, or handshake run before reconnecting signaling
@@ -1944,6 +2116,30 @@ fn spawn_controller_loops(
 
     info!(transport = ?transport.kind(), "Controller session loops started");
 
+    // Advertise DeskRT-style lossless 4:4:4 static refresh capability (scale_percent == 101)
+    // and current user target bitrate/FPS immediately upon session start.
+    {
+        let st_hint = Arc::clone(&state);
+        let tr_hint = transport.clone();
+        let eng_hint = Arc::clone(&engine);
+        tokio::spawn(async move {
+            let (cfg_fps, cfg_kbps) = {
+                let s = st_hint.settings.lock().await;
+                (s.get().target_fps.clamp(10, 60), s.get().max_bitrate_kbps.clamp(400, 40_000))
+            };
+            let _ = send_encrypted_message(
+                &tr_hint,
+                &eng_hint,
+                &SessionMessage::QualityHint {
+                    target_fps: cfg_fps,
+                    max_bitrate_kbps: cfg_kbps,
+                    scale_percent: 101,
+                },
+            )
+            .await;
+        });
+    }
+
     tokio::spawn(async move {
         let mut ping_interval = tokio::time::interval(Duration::from_secs(2));
         ping_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -2074,10 +2270,23 @@ fn spawn_controller_loops(
                                     }
                                 }
                             }
-                            SessionMessage::VideoFrame { monitor_id, width, height, is_keyframe, timestamp_us, data, .. } => {
+                            SessionMessage::VideoFrame { monitor_id, width, height, is_keyframe, timestamp_us, codec, data } => {
                                 if !saw_first_video {
                                     saw_first_video = true;
-                                    info!(width, height, is_keyframe, bytes = data.len(), "Controller received first VideoFrame");
+                                    info!(width, height, is_keyframe, ?codec, bytes = data.len(), "Controller received first VideoFrame");
+                                }
+                                if codec == kconnect_proto::VideoCodec::PngStill {
+                                    if let Ok(ch_guard) = state.video_channel.lock()
+                                        && let Some(ch) = ch_guard.as_ref()
+                                    {
+                                        let mut packet = Vec::with_capacity(12 + data.len());
+                                        packet.extend_from_slice(b"KCPN");
+                                        packet.extend_from_slice(&width.to_le_bytes());
+                                        packet.extend_from_slice(&height.to_le_bytes());
+                                        packet.extend_from_slice(&data);
+                                        let _ = ch.send(ipc::InvokeResponseBody::Raw(packet));
+                                    }
+                                    continue;
                                 }
                                 if state.recording_active.load(Ordering::Relaxed)
                                     && let Some(rec) = state.recorder.lock().await.as_mut()
@@ -2221,6 +2430,7 @@ fn start_host_video_worker(
     engine: Arc<Mutex<SessionEngine>>,
     capturer_holder: Arc<StdMutex<Option<kconnect_win_media::WinScreenCapturer>>>,
     force_idr: Arc<AtomicBool>,
+    peer_supports_sharp_still: Arc<AtomicBool>,
     target_quality: Arc<StdMutex<(u32, u8, u32)>>,
     quality_dirty: Arc<AtomicBool>,
     monitor_id: u32,
@@ -2244,6 +2454,7 @@ fn start_host_video_worker(
     let tr_pressure = transport.clone();
     let enc_stop_rx = vid_stop_rx.clone();
     let idr_flag = Arc::clone(&force_idr);
+    let still_cap_flag = Arc::clone(&peer_supports_sharp_still);
     let tq_enc = Arc::clone(&target_quality);
     let qd_enc = Arc::clone(&quality_dirty);
     let slot_enc = Arc::clone(&latest_slot);
@@ -2256,10 +2467,12 @@ fn start_host_video_worker(
             let mut logged_raw = false;
             let mut logged_backend = false;
             let mut last_raw: Option<kconnect_core::RawBgraFrame> = None;
+            let mut still_sent_for_last = true;
             let mut wake_seq: u64 = 0;
 
             loop {
-                let wait_outcome = slot_enc.wait_or_take(&mut wake_seq);
+                let wait_outcome =
+                    slot_enc.wait_or_take_timeout(&mut wake_seq, Duration::from_millis(200));
                 if *enc_stop_rx.borrow() {
                     break;
                 }
@@ -2283,7 +2496,36 @@ fn start_host_video_worker(
                         if let Some(prev) = last_raw.replace(newer) {
                             let _ = recycle_tx.try_send(prev.bgra);
                         }
+                        still_sent_for_last = false;
                         true
+                    }
+                    kconnect_win_media::capture::LatestFrameWait::Timeout => {
+                        if !still_sent_for_last
+                            && still_cap_flag.load(Ordering::Acquire)
+                            && tr_pressure.video_queue_pressure() == 0
+                            && let Some(raw) = last_raw.as_ref()
+                            && let Some(png_bytes) = kconnect_win_media::encode_bgra_sharp_png(
+                                raw.width,
+                                raw.height,
+                                raw.stride,
+                                &raw.bgra,
+                                1_500_000,
+                            )
+                        {
+                            let msg = SessionMessage::VideoFrame {
+                                monitor_id: raw.monitor_id,
+                                width: raw.width,
+                                height: raw.height,
+                                timestamp_us: raw.timestamp_us,
+                                is_keyframe: true,
+                                codec: kconnect_proto::VideoCodec::PngStill,
+                                data: png_bytes,
+                            };
+                            if enc_tx.try_send(msg).is_ok() {
+                                still_sent_for_last = true;
+                            }
+                        }
+                        false
                     }
                     kconnect_win_media::capture::LatestFrameWait::Woken => false,
                 };
@@ -2377,7 +2619,8 @@ fn start_host_video_worker(
                         info!(width, height, is_keyframe, bytes = data.len(), "Host sent first VideoFrame");
                     }
                     if state.recording_active.load(Ordering::Relaxed)
-                        && let SessionMessage::VideoFrame { is_keyframe, timestamp_us, ref data, .. } = msg
+                        && let SessionMessage::VideoFrame { is_keyframe, timestamp_us, codec, ref data, .. } = msg
+                        && codec == kconnect_proto::VideoCodec::H264
                         && let Some(rec) = state.recorder.lock().await.as_mut()
                     {
                         let _ = rec.write_h264_annexb(timestamp_us, is_keyframe, data);
@@ -2504,17 +2747,18 @@ async fn spawn_host_loops(
         transport.kind(),
         TransportKind::LanDirect | TransportKind::WanP2pQuic
     );
-    let cfg_bitrate = raw_base_bitrate.clamp(400, 30_000);
+    let cfg_bitrate = raw_base_bitrate.clamp(400, 40_000);
     let cfg_fps = raw_base_fps.clamp(10, 60);
-    // LAN/P2P starts at min(max(cfg_kbps, 16_000), 30_000) kbps @ 60 FPS & 2560px native;
-    // BlindRelay starts conservatively at min(cfg_kbps, 6_000) kbps and ramps up via AIMD.
+    // LAN/P2P starts crisp at 25-40 Mbps @ 60 FPS & 2560px (native 4K on HW MFT);
+    // BlindRelay starts at 4-10 Mbps and ramps cleanly without false RTT-floor drops.
     let (base_bitrate, base_fps, base_max_width) = if is_direct_transport {
-        (cfg_bitrate.max(16_000).min(30_000), cfg_fps.clamp(15, 60), 2560u32)
+        (cfg_bitrate.max(25_000).min(40_000), cfg_fps.clamp(15, 60), 2560u32)
     } else {
-        (cfg_bitrate.min(6_000), cfg_fps, 2560u32)
+        (cfg_bitrate.min(10_000).max(4_000), cfg_fps, 2560u32)
     };
     let target_quality = Arc::new(StdMutex::new((base_bitrate, base_fps, base_max_width)));
     let quality_dirty = Arc::new(AtomicBool::new(false));
+    let peer_supports_sharp_still = Arc::new(AtomicBool::new(false));
     let configured_quality = Arc::new(StdMutex::new((cfg_bitrate, cfg_fps)));
 
     #[cfg(windows)]
@@ -2525,6 +2769,7 @@ async fn spawn_host_loops(
             Arc::clone(&engine),
             Arc::clone(&capturer_holder),
             Arc::clone(&force_idr),
+            Arc::clone(&peer_supports_sharp_still),
             Arc::clone(&target_quality),
             Arc::clone(&quality_dirty),
             initial_monitor,
@@ -2578,6 +2823,7 @@ async fn spawn_host_loops(
         let mut ping_seq: u64 = 1;
         let latest_rtt_ms = Arc::new(AtomicU32::new(0));
         let mut ewma_rtt_ms: Option<u32> = None;
+        let mut baseline_rtt_ms: Option<u32> = None;
         let mut last_decrease = Instant::now() - Duration::from_secs(10);
         let mut clean_window_start: Option<Instant> = None;
         let mut disconnect_reason: Option<String> = None;
@@ -2639,6 +2885,7 @@ async fn spawn_host_loops(
                                 Arc::clone(&engine),
                                 Arc::clone(&capturer_holder),
                                 Arc::clone(&force_idr),
+                                Arc::clone(&peer_supports_sharp_still),
                                 Arc::clone(&target_quality),
                                 Arc::clone(&quality_dirty),
                                 current_monitor,
@@ -2728,16 +2975,19 @@ async fn spawn_host_loops(
                                     }
                                 }
                             }
-                            SessionMessage::QualityHint { target_fps, max_bitrate_kbps, .. } => {
-                                let clamped_kbps = max_bitrate_kbps.clamp(400, 30_000);
+                            SessionMessage::QualityHint { target_fps, max_bitrate_kbps, scale_percent } => {
+                                if scale_percent == 101 {
+                                    peer_supports_sharp_still.store(true, Ordering::Release);
+                                }
+                                let clamped_kbps = max_bitrate_kbps.clamp(400, 40_000);
                                 let clamped_fps = target_fps.clamp(10, 60);
                                 let initial_kbps = if is_direct_transport {
-                                    clamped_kbps.max(16_000).min(30_000)
+                                    clamped_kbps.max(25_000).min(40_000)
                                 } else {
-                                    clamped_kbps.min(6_000)
+                                    clamped_kbps.min(10_000).max(4_000)
                                 };
                                 let max_w = if initial_kbps < 1_500 { 1280 } else { 2560 };
-                                let eff_fps = if initial_kbps < 3_000 { clamped_fps.min(30) } else { clamped_fps };
+                                let eff_fps = if initial_kbps < 2_500 { clamped_fps.min(30) } else { clamped_fps };
                                 if let Ok(mut cfg) = configured_quality.lock() {
                                     *cfg = (clamped_kbps, clamped_fps);
                                 }
@@ -2767,19 +3017,26 @@ async fn spawn_host_loops(
                                     let smoothed_rtt =
                                         ewma_rtt_ms.map_or(rtt_ms, |prev| (prev * 3 + rtt_ms) / 4);
                                     ewma_rtt_ms = Some(smoothed_rtt);
+                                    baseline_rtt_ms = Some(
+                                        baseline_rtt_ms
+                                            .map_or(smoothed_rtt, |b| b.min(smoothed_rtt)),
+                                    );
                                     latest_rtt_ms.store(smoothed_rtt, Ordering::Relaxed);
 
-                                    // True AIMD controller:
-                                    // - Multiplicative decrease (* 0.65, min 600 kbps, 1.5s hold-down) on pressure >= 2 || smoothed_rtt > 200ms
-                                    // - Additive/proportional ramp (+20% per 3s clean window) up to configured ceiling
-                                    // - Drop FPS 60 -> 30 below 3000 kbps (or BlindRelay RTT > 120ms); drop max_encode_width -> 1280 below 1500 kbps
+                                    // RTT-inflation-aware AIMD controller:
+                                    // Never penalize a clean high-RTT VPN/WAN link; back off only on real queue pressure
+                                    // or sustained RTT inflation above the connection's own baseline.
                                     let pressure = transport.video_queue_pressure();
+                                    let rtt_inflation =
+                                        smoothed_rtt.saturating_sub(baseline_rtt_ms.unwrap_or(smoothed_rtt));
                                     if let Ok((cfg_kbps, cfg_fps)) = configured_quality.lock().map(|g| *g)
                                         && let Ok(mut tq) = target_quality.lock()
                                     {
                                         let (cur_kbps, cur_fps, cur_max_w) = *tq;
                                         let mut next_kbps = cur_kbps;
-                                        let congested = pressure >= 2 || smoothed_rtt > 200;
+                                        let congested = pressure >= 2
+                                            || (pressure >= 1 && rtt_inflation > 80)
+                                            || rtt_inflation > 180;
 
                                         if congested {
                                             clean_window_start = None;
@@ -2791,19 +3048,19 @@ async fn spawn_host_loops(
                                             let win_start = clean_window_start.get_or_insert_with(Instant::now);
                                             if win_start.elapsed() >= Duration::from_secs(3) {
                                                 let ceiling = if is_direct_transport {
-                                                    cfg_kbps.max(16_000).min(30_000)
+                                                    cfg_kbps.max(25_000).min(40_000)
                                                 } else {
                                                     cfg_kbps.min(30_000)
                                                 };
                                                 next_kbps = ((cur_kbps.saturating_mul(120)) / 100)
-                                                    .max(cur_kbps.saturating_add(200))
+                                                    .max(cur_kbps.saturating_add(250))
                                                     .min(ceiling);
                                                 clean_window_start = Some(Instant::now());
                                             }
                                         }
 
-                                        let next_fps = if next_kbps < 3_000
-                                            || (!is_direct_transport && smoothed_rtt > 120)
+                                        let next_fps = if next_kbps < 2_500
+                                            || (pressure >= 2 && !is_direct_transport)
                                         {
                                             cfg_fps.min(30)
                                         } else {
